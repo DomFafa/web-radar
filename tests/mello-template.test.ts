@@ -124,6 +124,14 @@ describe('Mello Coffee integrated template', () => {
     expect(contact).toContain('type="submit" disabled');
   });
 
+  it.each([true, false])('keeps the spam trap in the current contact form but out of view (preview %s)', (preview) => {
+    const draft = materialsDemoDraft(currentMaterialsTemplate('mello-coffee')!, 'en');
+    const contact = renderSite(draft, { ...opts, page: 'contact', preview });
+    expect(contact).toContain('<div class="honeypot" aria-hidden="true"><label>Website<input name="website" tabindex="-1" autocomplete="off">');
+    expect(contact).toMatch(/\.wr-mello-products \.honeypot\{[^}]*clip-path:inset\(50%\)/);
+    expect(contact.includes('type="submit" disabled')).toBe(preview);
+  });
+
   it('offers the main image and every unique supplemental view as accessible gallery controls', () => {
     const draft = customer();
     draft.products[0].gallery.unshift({ assetId: 'matcha-photo', sourceImageId: 'matcha-photo', kind: 'detail', caption: 'Duplicate main' });

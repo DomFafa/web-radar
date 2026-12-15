@@ -1,6 +1,7 @@
 import { pawfectDemoDraft } from './pawfect-demo';
 import type {Language} from '../../shared/model';
 import type {MaterialsTemplateContract,AppliedMaterials} from '../../shared/materials';
+import {isProductAboutCollectionRevision} from '../../shared/product-native-materials';
 import {defaultDraft} from '../domain';
 import {getMaterialsDemoSamples,unavailablePackagingSample} from './materials-demo-samples';
 
@@ -33,6 +34,10 @@ export function typedMaterialsDemoDraft(profile:MaterialsTemplateContract,lang:L
   if(single){copy.headline=single.name;copy.subtitle=single.text;copy.about=single.text;}
   for(const locale of draft.languages)draft.copy[locale]={...copy};
   const core:Record<string,string>={'about-headline':'Explore our collection','about-story':'Discuss product options and your assortment with our team.','about-highlights':'✓ | Product options | Discuss your assortment','hero-headline':copy.headline,'hero-subtitle':copy.subtitle,'primary-cta':copy.cta,'company-about':copy.about};
+  if(isProductAboutCollectionRevision(profile.templateId,profile.contractRevision)){
+    core['primary-cta']='Explore the collection';
+    core['inquiry-cta']=core['enquiry-cta']=core['cta-button']='Get in touch';
+  }
   const interfaceCopy=/^(?:Home|About(?: us)?|Contact(?: us)?|Products?|Catalog(?:ue)?|All products|Search(?: products)?|Name|Email|Phone|Company|Message|Send(?: inquiry)?|Submit|View details|Related products|Specifications|Material|Dimensions|Next|Previous|Close|Menu|Privacy policy|Terms(?: of use)?|Explore|Learn more|Read more)$/i;
   const textBindings=profile.textSlots.flatMap(slot=>draft.languages.map(locale=>{
     const example=slot.exampleText?.trim()||'';
