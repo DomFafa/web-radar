@@ -58,6 +58,18 @@ describe('durable confirmed materials receiver',()=>{
   const deferred=()=>{let resolve!:(response:Response)=>void;const promise=new Promise<Response>(r=>{resolve=r;});return{promise,resolve};};
   const progress=()=>service.status(fixture.principal,fixture.submissionId);
   const finish=async(limit=5)=>{for(let i=0;i<limit;i++){await service.tick();const receipt=await service.status(fixture.principal,fixture.submissionId);if(receipt.state!=='receiving')return receipt;}throw Error('did not finish');};
+  const sources=()=>[...objects].filter(([key])=>key.startsWith('projects/')).map(([,o])=>o.options.customMetadata.deliverySource);
+  function withListings(){
+    const list=vi.fn(async({prefix,include}:R2ListOptions)=>{
+      const entries=[...objects].filter(([key])=>key.startsWith(prefix!));
+      return {truncated:false,objects:entries.map(([key,o])=>({
+        key,size:o.bytes.length,httpMetadata:include?.includes('httpMetadata')?o.options.httpMetadata:undefined,
+        customMetadata:include?.includes('customMetadata')?o.options.customMetadata:undefined,
+      }))};
+    });
+    Object.assign(env.MEDIA,{list});
+    return list;
+  }
   async function stageGallery(count:number){
     const {userId,workspaceId}=fixture.principal;
     for(const media of fixture.materials.media){media.sourceAssetId=media.id;media.sourceVersion=media.sha256;}
@@ -74,8 +86,10 @@ describe('durable confirmed materials receiver',()=>{
     await service.submit(fixture.principal,fixture);
     expect((await finish()).state).toBe('accepted');
     expect(verify).toHaveBeenCalledExactlyOnceWith({userId:fixture.principal.userId,workspaceId:fixture.principal.workspaceId,
-      ...fixture.source,submissionId:fixture.submissionId,contentSha256:fixture.confirmation.contentSha256});
+      ...fixture.source,submissionId:fixture.submissionId,contentSha256:fixture.confirmation.contentSha256,mediaIds:["m0","m1"]});
     expect(fetches).toBe(2-count);
+    expect(sources().sort()).toEqual(count===1?['callback','staged']:['staged','staged']);
+    for(const [key,o] of objects)if(!key.startsWith('projects/'))expect(o.options?.customMetadata?.deliverySource).toBeUndefined();
     expect(websiteCalls).toEqual(['reserve','commit']);
   });
   it.each([403,409])('rejects staged assets when the confirmed source fails verification with %i',async status=>{
@@ -86,12 +100,23 @@ describe('durable confirmed materials receiver',()=>{
     expect(fetches).toBe(0);expect(await store.list('projects')).toHaveLength(0);
     expect(websiteCalls).not.toContain('commit');
   });
-  it.each([200,404,503])('requires ordinary authenticated transfers if batch verification returns %i',async status=>{
+  it('scopes verification to pending gallery IDs per batch and rejects a later revoked subset',async()=>{
+    fixture=await materialsFixture(12);
+    await stageGallery(12);
+    verify.mockResolvedValueOnce(new Response(null,{status:204})).mockResolvedValueOnce(new Response(null,{status:403}));
+    await service.submit(fixture.principal,fixture);
+    expect(await finish()).toMatchObject({state:'failed',receivedMedia:4,retryable:false});
+    const ids=fixture.materials.media.map(m=>m.id);
+    expect(verify.mock.calls.map(([r])=>(r as {mediaIds:string[]}).mediaIds)).toEqual([ids.slice(0,4),ids.slice(4,8)]);
+    expect(fetches).toBe(0);expect(websiteCalls).not.toContain('commit');
+  });
+  it.each([200,400,404,503])('requires ordinary authenticated transfers if batch verification returns %i',async status=>{
     await stageGallery(2);
     verify.mockResolvedValueOnce(new Response(null,{status}));
     await service.submit(fixture.principal,fixture);
     expect((await finish()).state).toBe('accepted');
     expect(verify).toHaveBeenCalledTimes(1);expect(fetches).toBe(2);
+    expect(sources()).toEqual(['callback','callback']);
   });
   it.each([3,20,24])('receives and replays all %i products with the original quota count',async count=>{
     fixture=await materialsFixture(count);
@@ -424,6 +449,52 @@ describe('durable confirmed materials receiver',()=>{
     write.resolve(imageResponse());await tick;
     expect(await progress()).toMatchObject({state:'failed',retryable:false,receivedMedia:2});
     expect(objects.size).toBe(0);expect(await store.list('projects')).toHaveLength(0);expect(await store.list('assets')).toHaveLength(0);
+  });
+  it('coalesces completed writes queued on the same lock into one durable checkpoint',async()=>{
+    fixture=await materialsFixture(4);
+    await env.DB.exec(`CREATE TABLE checkpoints(n INTEGER);
+      CREATE TRIGGER progress AFTER UPDATE ON idempotency
+      WHEN NEW.scope LIKE 'materials:%' AND json_extract(NEW.result,'$.receipt.state')='receiving'
+      BEGIN INSERT INTO checkpoints VALUES(json_extract(NEW.result,'$.receipt.receivedMedia')); END;`);
+    const gate=deferred();let serial:Promise<unknown>=gate.promise,waiting=0;
+    service=new MaterialsService(env,store,{lock:fn=>{waiting++;const next=serial.then(fn,fn);serial=next.catch(()=>{});return next;},schedule});
+    await service.submit(fixture.principal,fixture);const tick=service.tick();
+    await vi.waitFor(()=>expect(waiting).toBe(4));
+    expect((await progress()).receivedMedia).toBe(0);
+    gate.resolve(imageResponse());await tick;
+    expect((await progress()).state).toBe('accepted');
+    expect((await env.DB.prepare('SELECT n FROM checkpoints').all()).results).toEqual([{n:4}]);
+    expect(websiteCalls).toEqual(['reserve','commit']);
+  });
+  it.each(['intact','lost copy','lost original'])('indexes both namespaces on restart with %s',async scenario=>{
+    fixture=await materialsFixture(16);const list=withListings(),head=vi.spyOn(env.MEDIA,'head');
+    let now=Date.now();vi.spyOn(Date,'now').mockImplementation(()=>now);
+    respond=async()=>{if(fetches===8)now+=20_000;return imageResponse();};
+    await service.submit(fixture.principal,fixture);await service.tick();
+    expect(await progress()).toMatchObject({state:'receiving',receivedMedia:8});
+    const key=[...objects.keys()].find(k=>k.startsWith(scenario==='lost original'?'projects/':'website-results/')&&k.endsWith('-1'))!;
+    if(scenario!=='intact')expect(objects.delete(key)).toBe(true);
+    const put=vi.spyOn(env.MEDIA,'put');service=createService();
+    const receipt=await finish();
+    expect(head).not.toHaveBeenCalled();expect(list).toHaveBeenCalledTimes(4);expect(fetches).toBe(16);
+    if(scenario==='lost original'){
+      expect(receipt).toMatchObject({state:'failed',retryable:false,error:{code:'website_result_asset_missing'}});
+      expect(websiteCalls).toEqual(['reserve','release']);expect(objects.size).toBe(0);
+    }else{
+      expect(receipt.state).toBe('accepted');expect(websiteCalls).toEqual(['reserve','commit']);
+      expect(put.mock.calls.filter(([k])=>k===key)).toHaveLength(scenario==='lost copy'?1:0);
+      expect(objects.get(key)?.bytes).toEqual(materialsPng);
+    }
+  });
+  it.each(['network','truncated','missing metadata'])('uses per-object checks for a %s listing',async reason=>{
+    fixture=await materialsFixture(8);const list=withListings(),head=vi.spyOn(env.MEDIA,'head');
+    if(reason==='network')list.mockRejectedValueOnce(new Error('unavailable'));
+    else list.mockResolvedValueOnce({truncated:reason==='truncated',objects:reason==='truncated'?[]:[
+      {key:'incomplete',size:1,httpMetadata:undefined,customMetadata:undefined},
+    ]});
+    await service.submit(fixture.principal,fixture);
+    expect((await finish()).state).toBe('accepted');
+    expect(head).toHaveBeenCalledTimes(8);expect(fetches).toBe(8);expect(websiteCalls).toEqual(['reserve','commit']);
   });
   it('bounds work per tick and resumes a large submission without refetching completed media',async()=>{
     for(let i=2;i<115;i++)fixture.materials.media.push({...fixture.materials.media[0],id:`m${i}`,sourceAssetId:`source-${i}`});

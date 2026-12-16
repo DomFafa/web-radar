@@ -14,7 +14,7 @@ import { prRequest } from './product-radar';
 import { assetReferences, canManage, defaultDraft, expectedVersion, validateDraft } from './domain';
 import { DomainStore } from './domain-store';
 import { WebsiteQuota } from './website-quota';
-import { renderWebsiteResult, saveWebsiteResult, websiteResultAssetKey, websiteResultKey } from './website-results';
+import { indexMaterialAssets, renderWebsiteResult, saveWebsiteResult, websiteResultAssetKey, websiteResultKey } from './website-results';
 
 interface Operation {
   receipt:MaterialsReceipt;principal:Principal;projectId:string;snapshotKey:string;
@@ -24,7 +24,8 @@ interface Hooks {lock<T>(fn:()=>Promise<T>):Promise<T>;schedule(time:number):Pro
 const receiveConcurrency=4,receiveTickLimit=32,receiveTickMs=10_000,receiveBatchBytes=20*1024*1024;
 const time=()=>new Date().toISOString();
 const scopeFor=async(p:Principal)=>'materials:'+await sha256(canonical([p.userId,p.workspaceId]));
-const materialAssetId=(submissionId:string,index:number)=>`materials-${submissionId}-${index}`;
+const materialAssetPrefix=(submissionId:string)=>`materials-${submissionId}-`;
+const materialAssetId=(submissionId:string,index:number)=>materialAssetPrefix(submissionId)+index;
 /** Display equivalence survives an import only while every relevant visual is unchanged.
  * Asset IDs change between receipts, so compare verified bytes and binding positions. */
 function productVisualFingerprint(draft:Draft,productId:string,hashes:Map<string,string|undefined>):string|undefined{
@@ -168,23 +169,26 @@ export class MaterialsService {
       const staged=references?new Set<string>():undefined;
       const gallery=creation?.productCount&&input.source.revision===1
         ?new Set(input.materials.products.flatMap(product=>product.galleryMediaIds)):undefined;
-      // Share one fresh authorization per receiving tick. A rolled-back sender
-      // can still deliver through the original individually authorized route.
-      let verification:Promise<boolean>|undefined;
-      const verifyGallery=async()=>{
+      const pending=incoming.filter(({media})=>!operation.assets[media.id]);
+      // Never re-read a previous checkpoint or include a later batch which
+      // might not start before this tick expires.
+      const verifyGallery=async(mediaIds:string[])=>{
         try{
           const response=await prRequest(this.env,'/api/web-radar/service/material-assets/verify',{
             userId:principal.userId,workspaceId:principal.workspaceId,...input.source,
-            submissionId:input.submissionId,contentSha256:input.confirmation.contentSha256,
+            submissionId:input.submissionId,contentSha256:input.confirmation.contentSha256,mediaIds,
           });
           await response.body?.cancel();
           return response.status===204;
         }catch(error){
-          if(error instanceof ApiError&&(error.status===404||error.status>=500))return false;
+          // A previous sender rejects the optional subset with 400. Use its
+          // individually authenticated route, never an unverified upload.
+          if(error instanceof ApiError&&(error.status===400||error.status===404||error.status>=500))return false;
           throw error;
         }
       };
-      const pending=incoming.filter(({media})=>!operation.assets[media.id]);
+      const originals=creation?.productCount&&pending.length>receiveConcurrency
+        ?await indexMaterialAssets(this.env,`projects/${operation.projectId}/assets/${materialAssetPrefix(input.submissionId)}`):undefined;
       let offset=0;
       while(offset<pending.length&&offset<receiveTickLimit&&(offset===0||Date.now()<deadline)){
         const batch:typeof pending=[];let bytes=0;
@@ -197,11 +201,15 @@ export class MaterialsService {
         // write slots. Settle both sides even if one fails before cleanup.
         const writers=Array.from({length:receiveConcurrency},()=>Promise.resolve());
         let nextWriter=0;
+        const ready:typeof batch=[];
+        const mediaIds=batch.filter(({media})=>gallery?.has(media.id)).map(({media})=>media.id);
+        let verification:Promise<boolean>|undefined;
         const results=await Promise.allSettled(batch.map(async({media,asset})=>{
-          const saved=await this.env.MEDIA.head(asset.key);
+          const saved=originals?originals.get(asset.key):await this.env.MEDIA.head(asset.key);
           if(!saved||saved.customMetadata?.sha256!==media.sha256||saved.size!==media.bytes){
             let bytes=gallery?.has(media.id)?await readStagedMedia(this.env,input,media):undefined;
-            if(bytes&&!await (verification??=verifyGallery()))bytes=undefined;
+            if(bytes&&!await (verification??=verifyGallery(mediaIds)))bytes=undefined;
+            const deliverySource=bytes?'staged':'callback';
             if(!bytes){
               const response=await prRequest(this.env,'/api/web-radar/service/material-assets',{userId:principal.userId,workspaceId:principal.workspaceId,materialsId:input.source.materialsId,revision:input.source.revision,assetId:media.sourceAssetId,expectedVersion:media.sourceVersion,expectedSha256:media.sha256});
               bytes=await checkedMaterialsMedia(response,media);
@@ -209,15 +217,19 @@ export class MaterialsService {
             const copy=references?.has(asset.id)?websiteResultAssetKey(operation.projectId,1,asset.id):undefined;
             const writes=await Promise.allSettled((copy?[asset.key,copy]:[asset.key]).map(key=>{
               const lane=nextWriter++%receiveConcurrency;
-              const write=writers[lane].then(async()=>{await this.env.MEDIA.put(key,bytes,{httpMetadata:{contentType:media.mimeType},customMetadata:{sha256:media.sha256}});});
+              const write=writers[lane].then(async()=>{await this.env.MEDIA.put(key,bytes,{httpMetadata:{contentType:media.mimeType},customMetadata:key===asset.key?{sha256:media.sha256,deliverySource}:{sha256:media.sha256}});});
               writers[lane]=write.catch(()=>{});
               return write;
             }));
             for(const write of writes)if(write.status==='rejected')throw write.reason;
             if(copy)staged!.add(copy);
           }
+          // Coalesce only work already finished while waiting for the lock.
+          // A slow sibling must never delay a durable progress update.
+          ready.push({media,asset});
           await this.hooks.lock(async()=>{
-            operation.assets[media.id]=asset;
+            if(!ready.length)return;
+            for(const item of ready.splice(0))operation.assets[item.media.id]=item.asset;
             operation.receipt.receivedMedia=Object.keys(operation.assets).length;
             await this.update(scope,operation).run();
           });
