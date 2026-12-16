@@ -9,6 +9,7 @@ import type { AppEnv } from './env';
 import { ApiError, canonical, sha256 } from './http';
 import { currentMaterialsPrincipal } from './materials-auth';
 import { checkedMaterialsMedia } from './materials-media';
+import { readStagedMedia } from './materials-staging';
 import { prRequest } from './product-radar';
 import { assetReferences, canManage, defaultDraft, expectedVersion, validateDraft } from './domain';
 import { DomainStore } from './domain-store';
@@ -165,6 +166,24 @@ export class MaterialsService {
         ?draftFromMaterials(input,Object.fromEntries(incoming.map(({media,asset})=>[media.id,asset]))):undefined;
       const references=draftForCreate?new Set(assetReferences(draftForCreate)):undefined;
       const staged=references?new Set<string>():undefined;
+      const gallery=creation?.productCount&&input.source.revision===1
+        ?new Set(input.materials.products.flatMap(product=>product.galleryMediaIds)):undefined;
+      // Share one fresh authorization per receiving tick. A rolled-back sender
+      // can still deliver through the original individually authorized route.
+      let verification:Promise<boolean>|undefined;
+      const verifyGallery=async()=>{
+        try{
+          const response=await prRequest(this.env,'/api/web-radar/service/material-assets/verify',{
+            userId:principal.userId,workspaceId:principal.workspaceId,...input.source,
+            submissionId:input.submissionId,contentSha256:input.confirmation.contentSha256,
+          });
+          await response.body?.cancel();
+          return response.status===204;
+        }catch(error){
+          if(error instanceof ApiError&&(error.status===404||error.status>=500))return false;
+          throw error;
+        }
+      };
       const pending=incoming.filter(({media})=>!operation.assets[media.id]);
       let offset=0;
       while(offset<pending.length&&offset<receiveTickLimit&&(offset===0||Date.now()<deadline)){
@@ -181,8 +200,12 @@ export class MaterialsService {
         const results=await Promise.allSettled(batch.map(async({media,asset})=>{
           const saved=await this.env.MEDIA.head(asset.key);
           if(!saved||saved.customMetadata?.sha256!==media.sha256||saved.size!==media.bytes){
-            const response=await prRequest(this.env,'/api/web-radar/service/material-assets',{userId:principal.userId,workspaceId:principal.workspaceId,materialsId:input.source.materialsId,revision:input.source.revision,assetId:media.sourceAssetId,expectedVersion:media.sourceVersion,expectedSha256:media.sha256});
-            const bytes=await checkedMaterialsMedia(response,media);
+            let bytes=gallery?.has(media.id)?await readStagedMedia(this.env,input,media):undefined;
+            if(bytes&&!await (verification??=verifyGallery()))bytes=undefined;
+            if(!bytes){
+              const response=await prRequest(this.env,'/api/web-radar/service/material-assets',{userId:principal.userId,workspaceId:principal.workspaceId,materialsId:input.source.materialsId,revision:input.source.revision,assetId:media.sourceAssetId,expectedVersion:media.sourceVersion,expectedSha256:media.sha256});
+              bytes=await checkedMaterialsMedia(response,media);
+            }
             const copy=references?.has(asset.id)?websiteResultAssetKey(operation.projectId,1,asset.id):undefined;
             const writes=await Promise.allSettled((copy?[asset.key,copy]:[asset.key]).map(key=>{
               const lane=nextWriter++%receiveConcurrency;

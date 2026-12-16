@@ -9,6 +9,7 @@ import { testMode } from './env';
 import { createAuthApp, authenticate } from './auth';
 import { createTemplateGuidesApp } from './template-guides/api';
 import { createIntegrationApp } from './integration';
+import { cleanupStagedMedia } from './materials-staging';
 import { ApiError, errorResponse } from './http';
 import { integrationConfig, parentOrigins, isLoopback } from './product-radar';
 import { createProviders } from './providers';
@@ -116,4 +117,5 @@ app.all('/api/*', async (c) => {
 app.all('*', (c) => c.env.ASSETS.fetch(c.req.raw));
 export default Object.assign(app,{queue:outreachQueue,scheduled:(_event: ScheduledController,env: HonoEnv['Bindings'],ctx: ExecutionContext)=>{
   ctx.waitUntil(publishPendingEmailJobs(env));
+  ctx.waitUntil(cleanupStagedMedia(env).catch(() => console.warn('Website media cleanup deferred.')));
 }});

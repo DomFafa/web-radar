@@ -3,6 +3,7 @@ import {z} from 'zod';
 import type {HonoEnv} from './env';
 import {materialsPrincipalSchema,materialsSubmissionSchema} from '../shared/materials';
 import {currentMaterialsPrincipal,verifyMaterialsSecret} from './materials-auth';
+import {stageMaterialsMedia} from './materials-staging';
 import {ApiError,jsonBody} from './http';
 import {parentOrigins} from './product-radar';
 
@@ -11,6 +12,10 @@ export function registerMaterialsIntegration(app:Hono<HonoEnv>){
     const response=await c.env.COORDINATOR.getByName('global').fetch(new Request('https://coordinator.internal/internal/materials-submissions'+path,{method:'POST',headers:{'Content-Type':'application/json','X-WR-Principal':encodeURIComponent(JSON.stringify(principal))},body:JSON.stringify(body)}));
     return response;
   };
+  app.post('/materials-stage',async(c)=>{
+    await stageMaterialsMedia(c.env,c.req.raw);
+    return c.body(null,204);
+  });
   app.post('/materials-submissions',async(c)=>{
     await verifyMaterialsSecret(c.req.raw,c.env);
     const parsed=materialsSubmissionSchema.safeParse(await jsonBody(c.req.raw,1024*1024));

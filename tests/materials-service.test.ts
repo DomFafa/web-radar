@@ -1,6 +1,7 @@
 import{afterEach,beforeEach,describe,expect,it,vi}from'vitest';
 import{readFileSync}from'node:fs';
 import{testDb}from'./helpers/db';
+import{stageMaterialsMedia}from'../src/worker/materials-staging';
 import{MaterialsService}from'../src/worker/materials-service';
 import{DomainStore}from'../src/worker/domain-store';
 import{materialsFixture,materialsPng}from'./fixtures/materials';
@@ -14,6 +15,7 @@ import type{Project}from'../src/shared/model';
 describe('durable confirmed materials receiver',()=>{
   let env:AppEnv, service:MaterialsService, store:DomainStore, fixture:Awaited<ReturnType<typeof materialsFixture>>;
   let failAsset=false,revoked=false,fetches=0,respond:((assetId:string)=>Promise<Response>)|undefined;
+  const verify=vi.fn(async(_body:unknown)=>new Response(null,{status:204}));
   const schedule=vi.fn(async(_time:number)=>{});
   let quotaExhausted=false,quotaCommitUnavailable=false;
   const websiteCalls:string[]=[];
@@ -21,9 +23,10 @@ describe('durable confirmed materials receiver',()=>{
   const websiteClaims=new Map<string,{projectId:string;reservationId:string;status:string}>();
   const objects=new Map<string,{bytes:Uint8Array;options:any}>();
   beforeEach(async()=>{
+    verify.mockClear();
     fixture=await materialsFixture(2);failAsset=false;revoked=false;fetches=0;respond=undefined;objects.clear();schedule.mockClear();
     const db=testDb();await db.exec(readFileSync('migrations/0002_business.sql','utf8'));
-    const bucket={async put(key:string,value:any,options:any){const bytes=typeof value==='string'?new TextEncoder().encode(value):new Uint8Array(value);objects.set(key,{bytes,options});},async get(key:string){const o=objects.get(key);return o?{size:o.bytes.length,httpMetadata:o.options?.httpMetadata,customMetadata:o.options?.customMetadata,arrayBuffer:async()=>o.bytes.buffer.slice(o.bytes.byteOffset,o.bytes.byteOffset+o.bytes.length),text:async()=>new TextDecoder().decode(o.bytes)}:null;},async head(key:string){return this.get(key);},async delete(key:string|string[]){for(const k of typeof key==='string'?[key]:key)objects.delete(k);}};
+    const bucket={async put(key:string,value:any,options:any){const bytes=typeof value==='string'?new TextEncoder().encode(value):new Uint8Array(value);objects.set(key,{bytes,options});},async get(key:string){const o=objects.get(key);return o?{body:new Response(new Uint8Array(o.bytes)).body,size:o.bytes.length,httpMetadata:o.options?.httpMetadata,customMetadata:o.options?.customMetadata,arrayBuffer:async()=>o.bytes.buffer.slice(o.bytes.byteOffset,o.bytes.byteOffset+o.bytes.length),text:async()=>new TextDecoder().decode(o.bytes)}:null;},async head(key:string){return this.get(key);},async delete(key:string|string[]){for(const k of typeof key==='string'?[key]:key)objects.delete(k);}};
     env={DB:db,MEDIA:bucket,PRODUCT_RADAR_BASE_URL:'https://product.example.com',PRODUCT_RADAR_INTEGRATION_SECRET:'s'.repeat(40)}as unknown as AppEnv;
     store=new DomainStore(db);service=createService();
     websiteClaims.clear();websiteCalls.length=0;websiteBodies.length=0;quotaExhausted=false;quotaCommitUnavailable=false;
@@ -39,6 +42,7 @@ describe('durable confirmed materials receiver',()=>{
         return Response.json(row);
       }
       if(String(input).endsWith('/context'))return revoked?Response.json({}, {status:403}):Response.json({protocolVersion:1,principal:fixture.principal});
+      if(String(input).endsWith('/material-assets/verify'))return verify(JSON.parse(String(init?.body)));
       const body=JSON.parse(String(init?.body));fetches++;
       if(respond)return respond(body.assetId);
       if(failAsset&&body.assetId==='source-1')return Response.json({}, {status:503});
@@ -54,6 +58,41 @@ describe('durable confirmed materials receiver',()=>{
   const deferred=()=>{let resolve!:(response:Response)=>void;const promise=new Promise<Response>(r=>{resolve=r;});return{promise,resolve};};
   const progress=()=>service.status(fixture.principal,fixture.submissionId);
   const finish=async(limit=5)=>{for(let i=0;i<limit;i++){await service.tick();const receipt=await service.status(fixture.principal,fixture.submissionId);if(receipt.state!=='receiving')return receipt;}throw Error('did not finish');};
+  async function stageGallery(count:number){
+    const {userId,workspaceId}=fixture.principal;
+    for(const media of fixture.materials.media){media.sourceAssetId=media.id;media.sourceVersion=media.sha256;}
+    fixture.confirmation.contentSha256=await sha256(canonical({source:fixture.source,materials:fixture.materials}));
+    for(const media of fixture.materials.media.slice(0,count)){
+      const metadata=encodeURIComponent(JSON.stringify({userId,workspaceId,...fixture.source,media}));
+      await stageMaterialsMedia(env,new Request('https://web.example.test/',{method:'POST',body:materialsPng,
+        headers:{'Content-Type':media.mimeType,'X-Web-Radar-Secret':'s'.repeat(40),'X-Web-Radar-Stage':metadata}}));
+    }
+    expect(websiteCalls).toEqual([]);
+  }
+  it.each([1,2])('verifies the frozen gallery once and pulls only the missing images after %i uploads',async count=>{
+    await stageGallery(count);
+    await service.submit(fixture.principal,fixture);
+    expect((await finish()).state).toBe('accepted');
+    expect(verify).toHaveBeenCalledExactlyOnceWith({userId:fixture.principal.userId,workspaceId:fixture.principal.workspaceId,
+      ...fixture.source,submissionId:fixture.submissionId,contentSha256:fixture.confirmation.contentSha256});
+    expect(fetches).toBe(2-count);
+    expect(websiteCalls).toEqual(['reserve','commit']);
+  });
+  it.each([403,409])('rejects staged assets when the confirmed source fails verification with %i',async status=>{
+    await stageGallery(2);
+    verify.mockResolvedValueOnce(new Response(null,{status}));
+    await service.submit(fixture.principal,fixture);
+    expect(await finish()).toMatchObject({state:'failed',receivedMedia:0,retryable:false});
+    expect(fetches).toBe(0);expect(await store.list('projects')).toHaveLength(0);
+    expect(websiteCalls).not.toContain('commit');
+  });
+  it.each([200,404,503])('requires ordinary authenticated transfers if batch verification returns %i',async status=>{
+    await stageGallery(2);
+    verify.mockResolvedValueOnce(new Response(null,{status}));
+    await service.submit(fixture.principal,fixture);
+    expect((await finish()).state).toBe('accepted');
+    expect(verify).toHaveBeenCalledTimes(1);expect(fetches).toBe(2);
+  });
   it.each([3,20,24])('receives and replays all %i products with the original quota count',async count=>{
     fixture=await materialsFixture(count);
     const receipt=await service.submit(fixture.principal,fixture);expect(receipt.state).toBe('receiving');
