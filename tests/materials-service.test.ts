@@ -188,6 +188,100 @@ describe('durable confirmed materials receiver',()=>{
     expect(websiteBodies.filter(call=>call.action==='commit')).toHaveLength(1);
     expect(JSON.parse(new TextDecoder().decode(objects.get(`website-results/${receipt.projectId}/1/result.json`)!.bytes)).project.draft.company.name).not.toBe('Changed later');
   });
+  it('stores only referenced result copies from the same verified buffers without a second read or more than four writes',async()=>{
+    fixture=await materialsFixture(4);
+    fixture.materials.media.push({...fixture.materials.media[0],id:'unused',sourceAssetId:'unused'});
+    fixture.confirmation.contentSha256=await sha256(canonical({source:fixture.source,materials:fixture.materials}));
+    await service.submit(fixture.principal,fixture);
+    // The fixture normally implements head via get. Keep metadata requests
+    // separate here so a byte read during finalization is observable.
+    const get=env.MEDIA.get.bind(env.MEDIA),put=env.MEDIA.put.bind(env.MEDIA);
+    vi.spyOn(env.MEDIA,'head').mockImplementation(key=>get(key));
+    const reads=vi.spyOn(env.MEDIA,'get'),gate=deferred();
+    let active=0,peak=0;
+    const writes=vi.spyOn(env.MEDIA,'put').mockImplementation(async(...args:Parameters<typeof env.MEDIA.put>)=>{
+      peak=Math.max(peak,++active);
+      try{await gate.promise;return await put(...args);}finally{active--;}
+    });
+    const tick=service.tick();
+    try{
+      await vi.waitFor(()=>expect(active).toBe(4));
+      expect((await progress()).receivedMedia).toBe(0);
+      expect(writes.mock.calls.slice(0,4).filter(([key])=>key.startsWith('website-results/'))).toHaveLength(2);
+    }finally{gate.resolve(imageResponse());await tick;}
+    const receipt=await progress();
+    expect(receipt).toMatchObject({state:'accepted',receivedMedia:5});expect(peak).toBe(4);
+    expect(reads.mock.calls.map(([key])=>key)).toEqual([expect.stringMatching(/\/confirmed\.json$/)]);
+    expect(writes).toHaveBeenCalledTimes(10); // Five project assets, four independent copies, one manifest.
+    const base=`website-results/${receipt.projectId}/1/`;
+    const result=JSON.parse(new TextDecoder().decode(objects.get(base+'result.json')!.bytes));
+    expect(result.assets).toHaveLength(4);
+    for(const asset of result.assets){
+      const projectKey=`projects/${receipt.projectId}/assets/${asset.id}`;
+      expect(writes.mock.calls.find(([key])=>key===asset.key)![1]).toBe(writes.mock.calls.find(([key])=>key===projectKey)![1]);
+      objects.delete(projectKey);
+      expect(objects.get(asset.key)?.bytes).toEqual(materialsPng);
+    }
+    expect(objects.has(base+'assets/materials-'+fixture.submissionId+'-4')).toBe(false);
+    expect(objects.has(`projects/${receipt.projectId}/assets/materials-${fixture.submissionId}-4`)).toBe(true);
+  });
+  it('repairs just the missing copy after a split write failure and restart without downloading the project media again',async()=>{
+    await service.submit(fixture.principal,fixture);
+    const put=env.MEDIA.put.bind(env.MEDIA);
+    const fail=vi.spyOn(env.MEDIA,'put').mockImplementation(async(...args:Parameters<typeof env.MEDIA.put>)=>{
+      if(args[0].startsWith('website-results/')&&args[0].endsWith('-0'))throw Error('archive unavailable');
+      return put(...args);
+    });
+    await service.tick();
+    expect(await progress()).toMatchObject({state:'failed',receivedMedia:1,retryable:true});
+    expect(websiteCalls).not.toContain('commit');
+    expect([...objects.keys()].filter(key=>key.startsWith('projects/'))).toHaveLength(2);
+    expect([...objects.keys()].filter(key=>key.startsWith('website-results/'))).toHaveLength(1);
+    fail.mockRestore();const repaired=vi.spyOn(env.MEDIA,'put');
+    service=createService();await service.submit(fixture.principal,fixture);
+    const receipt=await finish();
+    expect(receipt.state).toBe('accepted');expect(fetches).toBe(2);
+    const base=`website-results/${receipt.projectId}/1/`;
+    expect(repaired.mock.calls.map(([key])=>key)).toEqual([base+'assets/materials-'+fixture.submissionId+'-0',base+'result.json']);
+    expect(websiteCalls.filter(call=>call==='commit')).toHaveLength(1);
+  });
+  it('does not settle a resumed receipt when only the archived copy survives',async()=>{
+    failAsset=true;await service.submit(fixture.principal,fixture);
+    expect(await finish()).toMatchObject({state:'failed',retryable:true,receivedMedia:1});
+    for(const key of objects.keys())if(key.startsWith('projects/'))objects.delete(key);
+    failAsset=false;service=createService();await service.submit(fixture.principal,fixture);
+    expect(await finish()).toMatchObject({state:'failed',retryable:false,error:{code:'website_result_asset_missing'}});
+    expect(objects.size).toBe(0);expect(websiteCalls).toEqual(['reserve','release']);
+  });
+  it('keeps a late receiver from replacing a result that has already settled',async()=>{
+    await service.submit(fixture.principal,fixture);
+    const gate=deferred(),get=env.MEDIA.get.bind(env.MEDIA);
+    const read=vi.spyOn(env.MEDIA,'get').mockImplementationOnce(async key=>{await gate.promise;return get(key);});
+    const late=service.tick();
+    await vi.waitFor(()=>expect(read).toHaveBeenCalled());
+    service=createService();const accepted=await finish();
+    expect(accepted.state).toBe('accepted');
+    const put=vi.spyOn(env.MEDIA,'put'),remove=vi.spyOn(env.MEDIA,'delete');
+    gate.resolve(imageResponse());await late;
+    expect(put).not.toHaveBeenCalled();expect(remove).not.toHaveBeenCalled();
+    expect(await progress()).toEqual(accepted);expect(websiteCalls).toEqual(['reserve','commit']);
+  });
+  it('removes an expired uncommitted manifest and both sets of media even after a lost manifest response',async()=>{
+    await service.submit(fixture.principal,fixture);
+    const put=env.MEDIA.put.bind(env.MEDIA);
+    vi.spyOn(env.MEDIA,'put').mockImplementation(async(...args:Parameters<typeof env.MEDIA.put>)=>{
+      const result=await put(...args);
+      if(args[0].endsWith('/result.json'))throw Error('lost manifest response');
+      return result;
+    });
+    await service.tick();
+    expect(await progress()).toMatchObject({state:'failed',retryable:true});expect(objects.size).toBe(6);
+    expect(websiteCalls).not.toContain('commit');
+    await env.DB.prepare("UPDATE idempotency SET result=json_set(result,'$.expiresAt',0) WHERE scope LIKE 'materials:%' AND request_id=?").bind(fixture.submissionId).run();
+    service=createService();await service.tick();
+    expect(await progress()).toMatchObject({state:'failed',retryable:false,error:{code:'submission_expired'}});
+    expect(objects.size).toBe(0);expect(websiteCalls).toEqual(['reserve','release']);
+  });
   it('does not accept or charge materials until every preview page renders successfully',async()=>{
     const renderer=vi.spyOn(templates,'renderSite').mockImplementationOnce(()=>{throw Error('Renderer failed');});
     await service.submit(fixture.principal,fixture);await service.tick();
@@ -269,7 +363,9 @@ describe('durable confirmed materials receiver',()=>{
     await vi.waitFor(async()=>expect(await progress()).toMatchObject({state:'receiving',receivedMedia:2}));
     pending.get('source-2')!.resolve(imageResponse());await tick;
     expect(await progress()).toMatchObject({state:'failed',retryable:true,receivedMedia:3});expect(fetches).toBe(4);
-    expect(await store.list('projects')).toHaveLength(0);expect(objects.size).toBe(4);
+    expect(await store.list('projects')).toHaveLength(0);expect(objects.size).toBe(7);
+    expect([...objects.keys()].filter(key=>key.startsWith('projects/'))).toHaveLength(3);
+    expect([...objects.keys()].filter(key=>key.startsWith('website-results/')&&key.includes('/assets/'))).toHaveLength(3);
     service=createService();respond=undefined;await service.submit(fixture.principal,fixture);await service.tick();
     expect(await progress()).toMatchObject({state:'accepted',receivedMedia:8});expect(fetches).toBe(9);
   });
@@ -284,7 +380,8 @@ describe('durable confirmed materials receiver',()=>{
     pending.get('source-1')!.resolve(Response.json({}, {status:409}));
     pending.get('source-2')!.resolve(imageResponse());pending.get('source-3')!.resolve(imageResponse());
     await vi.waitFor(async()=>{expect(writing).toBe(true);expect(await progress()).toMatchObject({state:'receiving',receivedMedia:1});});
-    expect(objects.size).toBe(2);expect(fetches).toBe(4);expect(await store.list('projects')).toHaveLength(0);
+    expect(objects.size).toBe(3);expect(fetches).toBe(4);expect(await store.list('projects')).toHaveLength(0);
+    expect([...objects.keys()].filter(key=>key.endsWith('-2'))).toHaveLength(2);
     write.resolve(imageResponse());await tick;
     expect(await progress()).toMatchObject({state:'failed',retryable:false,receivedMedia:2});
     expect(objects.size).toBe(0);expect(await store.list('projects')).toHaveLength(0);expect(await store.list('assets')).toHaveLength(0);
@@ -354,8 +451,12 @@ describe('durable confirmed materials receiver',()=>{
   });
   it('preserves a newer project edit if an update finishes after expectedVersion changes',async()=>{
     await service.submit(fixture.principal,fixture);const first=await finish();const p=(await store.one<Project>('projects',first.projectId!))!;
+    const archived=[...objects.entries()].filter(([key])=>key.startsWith('website-results/'));
+    const writes=vi.spyOn(env.MEDIA,'put');
     fixture.submissionId=crypto.randomUUID();fixture.source.revision=2;fixture.target={mode:'update',projectId:p.id,expectedVersion:p.version};fixture.confirmation.contentSha256=await sha256(canonical({source:fixture.source,materials:fixture.materials}));
     await service.submit(fixture.principal,fixture);p.version++;p.name='Edited meanwhile';await store.update('projects',p).run();
     const receipt=await finish();expect(receipt.state).toBe('failed');expect(receipt.error?.code).toBe('version_conflict');expect((await store.one<Project>('projects',p.id))?.name).toBe('Edited meanwhile');
+    expect(writes.mock.calls.some(([key])=>key.startsWith('website-results/'))).toBe(false);
+    expect([...objects.entries()].filter(([key])=>key.startsWith('website-results/'))).toEqual(archived);
   });
 });

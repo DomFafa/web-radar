@@ -7,6 +7,8 @@ import { siteFilePath } from './static-site';
 
 export interface WebsiteResult { project: Project; pages: Record<string, string>; assets: Asset[] }
 const resultBase = (id: string, version: number) => `website-results/${id}/${version}`;
+export const websiteResultKey = (id: string, version: number) => resultBase(id, version) + '/result.json';
+export const websiteResultAssetKey = (id: string, version: number, assetId: string) => resultBase(id, version) + '/assets/' + assetId;
 
 /** Render every delivered page before a website can be settled. No public publication occurs. */
 export async function renderWebsiteResult(project: Project, render: (options: RenderOptions) => Promise<string> | string = options => renderSite(project.draft, options)): Promise<Record<string, string>> {
@@ -29,8 +31,8 @@ export async function renderWebsiteResult(project: Project, render: (options: Re
 }
 
 /** The billed version owns its media so later edits/deletion cannot change its receipt. */
-export async function saveWebsiteResult(env: AppEnv, project: Project, pages: Record<string, string>, assets: Asset[]): Promise<string> {
-  const key = resultBase(project.id, project.version) + '/result.json';
+export async function saveWebsiteResult(env: AppEnv, project: Project, pages: Record<string, string>, assets: Asset[], staged?: ReadonlySet<string>): Promise<string> {
+  const key = websiteResultKey(project.id, project.version);
   const references = new Set(assetReferences(project.draft));
   const pending = [...references].map(id => {
     const asset = assets.find(item => item.id === id);
@@ -49,10 +51,23 @@ export async function saveWebsiteResult(env: AppEnv, project: Project, pages: Re
       batch.push(asset); bytes += asset.size; offset++;
     }
     const results = await Promise.allSettled(batch.map(async asset => {
+      const copy = {...asset, key: websiteResultAssetKey(project.id, project.version, asset.id)};
+      if (staged?.has(copy.key)) return copy;
+      // Earlier receive ticks may have copied both objects or just the project
+      // asset (legacy receiver or interrupted write). Never assume a second copy.
+      if (staged && asset.sha256) {
+        const saved = await env.MEDIA.head(copy.key);
+        if (saved?.customMetadata?.sha256 === asset.sha256 && saved.size === asset.size && saved.httpMetadata?.contentType === asset.contentType) {
+          const original = await env.MEDIA.head(asset.key);
+          requireCondition(original?.customMetadata?.sha256 === asset.sha256 && original.size === asset.size,
+            409, 'website_result_asset_missing', '网站素材尚未完整保存，请重试。');
+          return copy;
+        }
+      }
       const object = await env.MEDIA.get(asset.key);
       requireCondition(object, 409, 'website_result_asset_missing', '网站素材尚未完整保存，请重试。');
-      const copy = {...asset, key: resultBase(project.id, project.version) + '/assets/' + asset.id};
-      await env.MEDIA.put(copy.key, await object.arrayBuffer(), {httpMetadata: {contentType: asset.contentType}});
+      const checksum = staged && asset.sha256 ? {sha256: asset.sha256, customMetadata: {sha256: asset.sha256}} : {};
+      await env.MEDIA.put(copy.key, await object.arrayBuffer(), {httpMetadata: {contentType: asset.contentType}, ...checksum});
       return copy;
     }));
     // Settle every write before releasing the caller's lock or allowing a retry.
@@ -67,6 +82,6 @@ export async function saveWebsiteResult(env: AppEnv, project: Project, pages: Re
 
 export async function loadWebsiteResult(env: AppEnv, projectId: string, version: number): Promise<WebsiteResult | undefined> {
   requireCondition(Number.isSafeInteger(version) && version > 0, 400, 'invalid_version', '网站版本无效。');
-  const object = await env.MEDIA.get(resultBase(projectId, version) + '/result.json');
+  const object = await env.MEDIA.get(websiteResultKey(projectId, version));
   return object ? JSON.parse(await object.text()) as WebsiteResult : undefined;
 }
