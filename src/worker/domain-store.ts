@@ -20,7 +20,13 @@ export class DomainStore {
     return result;
   }
   statusProjects(ids: readonly string[]): Promise<Map<string, StatusReadResult<Project>>> {
-    return this.statusRows(ids, `SELECT id,data FROM projects WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+    // Only published projects compare the complete draft against an active release.
+    // Leave all access, receipt and page-planning fields intact for every status read.
+    return this.statusRows(ids, `SELECT id, CASE
+      WHEN NOT json_valid(data) THEN data
+      WHEN json_extract(data, '$.publishedReleaseId') IS NOT NULL THEN data
+      ELSE json_replace(data, '$.draft.materials.imageBindings', json('[]'), '$.draft.materials.textBindings', json('[]'))
+      END AS data FROM projects WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
   }
   statusLatestJobs(projectIds: readonly string[]): Promise<Map<string, StatusReadResult<Job>>> {
     const latest = "(SELECT rowid FROM jobs WHERE project_id=? AND kind='publish' ORDER BY created_at DESC,rowid DESC LIMIT 1)";

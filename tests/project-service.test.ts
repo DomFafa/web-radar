@@ -267,6 +267,18 @@ describe('Product Radar private project service', () => {
     expect(coordinator).not.toHaveBeenCalled(); expect(providers.publish).not.toHaveBeenCalled(); expect(providers.resolveHostingTarget).not.toHaveBeenCalled();
     expect({ projects: await store.list('projects'), jobs: await store.list('jobs'), releases: await store.list('releases') }).toEqual(records);
   });
+  it('keeps binding-heavy unpublished rows small and reads full published drafts for comparison', async () => {
+    const { p } = await largeProject();
+    const published = { ...p, id: crypto.randomUUID(), publishedReleaseId: crypto.randomUUID() };
+    await store.insert('projects', published).run();
+    const rows = await store.statusProjects([p.id, published.id]);
+    expect(JSON.stringify(rows.get(p.id)).length).toBeLessThan(JSON.stringify(p).length / 2);
+    expect(rows.get(published.id)).toEqual({ value: published });
+    const expected = await (await call(p.id, 'status')).json();
+    const result: any = await (await post('/projects/status-batch', { projectIds: [p.id] })).json();
+    expect(result.items).toEqual([{projectId: p.id, status: 200, value: expected}]);
+    expect(await store.one<Project>('projects', p.id)).toEqual(p);
+  });
   it('keeps batch project ACL, materials and read failures per item without dropping successful peers', async () => {
     const p = await accepted(); current.workspaceRole = 'member';
     const foreign = { ...p, id: crypto.randomUUID(), workspaceId: 'foreign-workspace' };
