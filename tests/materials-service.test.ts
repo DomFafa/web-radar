@@ -1,6 +1,7 @@
 import{afterEach,beforeEach,describe,expect,it,vi}from'vitest';
 import{readFileSync}from'node:fs';
 import{testDb}from'./helpers/db';
+import{cleanupPreparedMedia}from'../src/worker/materials-preparation';
 import{stageMaterialsMedia}from'../src/worker/materials-staging';
 import{MaterialsService}from'../src/worker/materials-service';
 import{DomainStore}from'../src/worker/domain-store';
@@ -70,17 +71,100 @@ describe('durable confirmed materials receiver',()=>{
     Object.assign(env.MEDIA,{list});
     return list;
   }
-  async function stageGallery(count:number){
+  async function stageGallery(count:number,paired=false){
     const {userId,workspaceId}=fixture.principal;
     for(const media of fixture.materials.media){media.sourceAssetId=media.id;media.sourceVersion=media.sha256;}
     fixture.confirmation.contentSha256=await sha256(canonical({source:fixture.source,materials:fixture.materials}));
     for(const media of fixture.materials.media.slice(0,count)){
       const metadata=encodeURIComponent(JSON.stringify({userId,workspaceId,...fixture.source,media}));
       await stageMaterialsMedia(env,new Request('https://web.example.test/',{method:'POST',body:materialsPng,
-        headers:{'Content-Type':media.mimeType,'X-Web-Radar-Secret':'s'.repeat(40),'X-Web-Radar-Stage':metadata}}));
+        headers:{'Content-Type':media.mimeType,'X-Web-Radar-Secret':'s'.repeat(40),'X-Web-Radar-Stage':metadata,...(paired?{'X-Web-Radar-Prepare':'paired-v1'}:{})}}));
     }
     expect(websiteCalls).toEqual([]);
   }
+  it('adopts both private files across edits only after checking the current frozen revision',async()=>{
+    fixture=await materialsFixture(9);
+    withListings();
+    await stageGallery(9,true);
+    expect(await store.list('projects')).toHaveLength(0);
+    expect(await store.list('assets')).toHaveLength(0);
+    expect(objects.size).toBe(18);
+    expect([...objects.keys()].every(key=>/\/assets\/prepared-[0-9a-f]{64}$/.test(key))).toBe(true);
+    fixture.source.revision=9;
+    fixture.materials.media.reverse();
+    fixture.confirmation.contentSha256=await sha256(canonical({source:fixture.source,materials:fixture.materials}));
+    const put=vi.spyOn(env.MEDIA,'put');
+    await service.submit(fixture.principal,fixture);
+    const accepted=await finish();
+    expect(accepted.state).toBe('accepted');
+    expect(verify.mock.calls.map(([arg])=>{
+      const body=arg as {prepared:boolean;revision:number;mediaIds:string[]};
+      return [body.prepared,body.revision,body.mediaIds.length];
+    })).toEqual([[true,9,8],[true,9,1]]);
+    expect(fetches).toBe(0);
+    expect(put.mock.calls.map(([key])=>key.split('/').at(-1))).toEqual(['confirmed.json','result.json']);
+    expect(await service.submit(fixture.principal,fixture)).toEqual(accepted);
+    expect(websiteCalls).toEqual(['reserve','commit']);
+    await env.DB.prepare("UPDATE idempotency SET result=json_set(result,'$.expiresAt',0) WHERE scope GLOB 'materials-stage:*'").run();
+    await cleanupPreparedMedia(env);
+    expect(objects.size).toBe(20);
+    expect([...objects.keys()].filter(key=>key.includes('/assets/')).every(key=>key.includes('/'+accepted.projectId+'/'))).toBe(true);
+  });
+  it.each(['missing','corrupt','callback'])('pulls only the affected image when an earlier file is %s',async reason=>{
+    await stageGallery(2,true);
+    const [key,o]=[...objects].find(([k])=>k.startsWith('website-results/'))!;
+    if(reason==='missing')objects.delete(key);
+    if(reason==='corrupt')o.bytes[o.bytes.length-1]^=1;
+    if(reason==='callback')o.options.customMetadata.deliverySource='callback';
+    const put=vi.spyOn(env.MEDIA,'put');
+    await service.submit(fixture.principal,fixture);
+    expect((await finish()).state).toBe('accepted');
+    expect(fetches).toBe(1);
+    expect(put.mock.calls.filter(([k])=>k.includes('/assets/'))).toHaveLength(2);
+    expect(sources().sort()).toEqual(['callback','prepared']);
+  });
+  it('does not trust prewritten files when the source revokes access',async()=>{
+    withListings();
+    await stageGallery(2,true);
+    verify.mockResolvedValueOnce(new Response(null,{status:403}));
+    await service.submit(fixture.principal,fixture);
+    expect(await finish()).toMatchObject({state:'failed',receivedMedia:0,retryable:false});
+    expect(objects.size).toBe(0);
+    expect(websiteCalls).toEqual(['reserve','release']);
+  });
+  it('binds a prepared namespace to one submission and keeps it through a retry',async()=>{
+    withListings();
+    await stageGallery(2,true);
+    const other={...fixture,submissionId:crypto.randomUUID()};
+    await service.submit(fixture.principal,fixture);
+    await service.submit(fixture.principal,other);
+    const reserved=websiteBodies.filter(call=>call.action==='reserve').map(call=>call.body.projectId);
+    expect(new Set(reserved).size).toBe(2);
+    await env.DB.prepare("UPDATE idempotency SET result=json_set(result,'$.expiresAt',0) WHERE scope GLOB 'materials-stage:*'").run();
+    await cleanupPreparedMedia(env);
+    expect(objects.size).toBe(6);
+    await service.tick();await service.tick();
+    expect((await progress()).projectId).toBe(reserved[0]);
+    expect((await service.status(fixture.principal,other.submissionId)).projectId).toBe(reserved[1]);
+    expect(fetches).toBe(2);
+    expect(verify).toHaveBeenCalledTimes(1);
+  });
+  it('retries cleanup of a half-written pair without touching another draft',async()=>{
+    withListings();
+    vi.spyOn(env.MEDIA,'put').mockRejectedValueOnce(Error('interrupted'));
+    await expect(stageGallery(1,true)).rejects.toThrow('interrupted');
+    expect(objects.size).toBe(1);
+    await env.DB.prepare("UPDATE idempotency SET result=json_set(result,'$.expiresAt',0) WHERE scope GLOB 'materials-stage:*'").run();
+    fixture.source.materialsId='other';
+    await stageGallery(1,true);
+    vi.spyOn(env.MEDIA,'delete').mockRejectedValueOnce(Error('retry'));
+    await expect(cleanupPreparedMedia(env)).rejects.toThrow('retry');
+    expect(objects.size).toBe(3);
+    await cleanupPreparedMedia(env);
+    expect(objects.size).toBe(2);
+    expect(await store.list('projects')).toHaveLength(0);
+    expect(websiteCalls).toEqual([]);
+  });
   it.each([1,2])('verifies the frozen gallery once and pulls only the missing images after %i uploads',async count=>{
     await stageGallery(count);
     await service.submit(fixture.principal,fixture);
@@ -330,7 +414,8 @@ describe('durable confirmed materials receiver',()=>{
     expect(put).not.toHaveBeenCalled();expect(remove).not.toHaveBeenCalled();
     expect(await progress()).toEqual(accepted);expect(websiteCalls).toEqual(['reserve','commit']);
   });
-  it('removes an expired uncommitted manifest and both sets of media even after a lost manifest response',async()=>{
+  it.each([false,true])('removes an expired uncommitted manifest and both sets of media after a lost response (prepared=%s)',async prepared=>{
+    if(prepared){withListings();await stageGallery(2,true);}
     await service.submit(fixture.principal,fixture);
     const put=env.MEDIA.put.bind(env.MEDIA);
     vi.spyOn(env.MEDIA,'put').mockImplementation(async(...args:Parameters<typeof env.MEDIA.put>)=>{

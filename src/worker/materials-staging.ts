@@ -5,11 +5,11 @@ import type { AppEnv } from './env';
 import { ApiError, canonical, sha256 } from './http';
 import { currentMaterialsPrincipal, verifyMaterialsSecret } from './materials-auth';
 import { checkedMaterialsMedia } from './materials-media';
+import { prepareMaterialsPair } from './materials-preparation';
 
 const stageSchema = materialsSubmissionSchema.shape.source.extend({
   userId: materialsPrincipalSchema.shape.userId,
   workspaceId: materialsPrincipalSchema.shape.workspaceId,
-  revision: z.literal(1),
   media: materialsMediaSchema,
 });
 const prefix = 'materials-stage/v1/';
@@ -17,7 +17,7 @@ const hour = 3_600_000;
 const bucket = (time: number) => prefix + new Date(time).toISOString().slice(0, 13) + '/';
 const eligible = (media: MaterialsMedia) => media.id === media.sourceAssetId && media.sourceVersion === media.sha256;
 
-/** Private, disposable copies only. No project, receipt or quota exists at this point. */
+/** Private media only. No project, receipt or quota exists at this point. */
 export async function stageMaterialsMedia(env: AppEnv, request: Request): Promise<void> {
   await verifyMaterialsSecret(request, env);
   const encoded = request.headers.get('X-Web-Radar-Stage');
@@ -26,13 +26,15 @@ export async function stageMaterialsMedia(env: AppEnv, request: Request): Promis
     if (encoded && encoded.length <= 16_384) raw = JSON.parse(decodeURIComponent(encoded));
   } catch { /* Invalid metadata is rejected below without echoing the header. */ }
   const parsed = stageSchema.safeParse(raw);
-  if (!parsed.success || !eligible(parsed.data.media))
+  const paired = request.headers.get('X-Web-Radar-Prepare') === 'paired-v1';
+  if (!parsed.success || (!paired && parsed.data.revision !== 1) || !eligible(parsed.data.media))
     throw new ApiError(400, 'invalid_materials_stage', '预传素材信息无效。');
   const { userId, workspaceId, media } = parsed.data;
   const principal = await currentMaterialsPrincipal(env, { userId, workspaceId });
   if (!writeBusiness(principal)) throw new ApiError(403, 'read_only_role', '当前角色不能接收项目资料。');
   if (!request.body) throw new ApiError(400, 'missing_media', '缺少预传图片。');
   const bytes = await checkedMaterialsMedia(new Response(request.body, { headers: request.headers }), media);
+  if (paired) return prepareMaterialsPair(env, parsed.data, bytes);
   const digest = await sha256(canonical(parsed.data));
   await env.MEDIA.put(bucket(Date.now()) + digest, bytes, {
     sha256: media.sha256, httpMetadata: { contentType: media.mimeType },
