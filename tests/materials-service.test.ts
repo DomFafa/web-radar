@@ -145,6 +145,40 @@ describe('durable confirmed materials receiver',()=>{
     expect(groups.flat()).toEqual(fixture.materials.media.slice(0,prepared).map(media=>media.id));
     expect(fetches).toBe(41-prepared);expect(websiteCalls).toEqual(['reserve','commit']);
   });
+  it.each([204,409])('receives a missing pair during live verification and settles both before handling %i',async status=>{
+    await submitPairs(9,8);
+    const slow=deferred();
+    verify.mockImplementationOnce(()=>slow.promise);
+    const tick=service.tick();
+    try{
+      await vi.waitFor(async()=>expect(await progress()).toMatchObject({state:'receiving',receivedMedia:1}));
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect(websiteCalls).toEqual(['reserve']);
+      expect(await store.list('projects')).toEqual([]);
+    }finally{slow.resolve(new Response(null,{status}));await tick;}
+    expect(fetches).toBe(1);
+    if(status===409){
+      expect(await progress()).toMatchObject({state:'failed',retryable:false});
+      expect(objects.size).toBe(0);expect(websiteCalls).toEqual(['reserve','release']);
+      expect(await store.list('projects')).toEqual([]);
+    }else{
+      expect(await progress()).toMatchObject({state:'accepted',receivedMedia:9});
+      expect(websiteCalls).toEqual(['reserve','commit']);
+    }
+  });
+  it('keeps a full callback wave together when it cannot fit beside both verification groups',async()=>{
+    await submitPairs(16,12);
+    const slow=deferred();
+    verify.mockImplementationOnce(()=>slow.promise);
+    const tick=service.tick();
+    try{
+      await vi.waitFor(async()=>expect((await progress()).receivedMedia).toBe(4));
+      expect(fetches).toBe(0);
+    }finally{slow.resolve(new Response(null,{status:204}));await tick;}
+    expect(fetches).toBe(4);
+    expect(await progress()).toMatchObject({state:'accepted',receivedMedia:16});
+    expect(websiteCalls).toEqual(['reserve','commit']);
+  });
   it('starts no new verification group after the tick deadline and resumes only missing IDs',async()=>{
     await submitPairs(17);
     let now=Date.now();

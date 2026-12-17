@@ -245,6 +245,32 @@ export class MaterialsService {
           operation.receipt.receivedMedia=operation.prepared?.length??Object.keys(operation.assets).length;
           await this.update(scope,operation).run();
         });
+        const receive=async({media,asset}:typeof batch[number])=>{
+          const saved=operation.prepared?undefined:originals?originals.get(asset.key):await this.env.MEDIA.head(asset.key);
+          if(!saved||saved.customMetadata?.sha256!==media.sha256||saved.size!==media.bytes){
+            let bytes=gallery?.has(media.id)?await readStagedMedia(this.env,input,media):undefined;
+            if(bytes&&!await (verification??=verifySources(mediaIds)))bytes=undefined;
+            const deliverySource=bytes?'staged':'callback';
+            if(!bytes){
+              const response=await prRequest(this.env,'/api/web-radar/service/material-assets',{userId:principal.userId,workspaceId:principal.workspaceId,materialsId:input.source.materialsId,revision:input.source.revision,assetId:media.sourceAssetId,expectedVersion:media.sourceVersion,expectedSha256:media.sha256});
+              bytes=await checkedMaterialsMedia(response,media);
+            }
+            const copy=references?.has(asset.id)?websiteResultAssetKey(operation.projectId,1,asset.id):undefined;
+            const writes=await Promise.allSettled((copy?[asset.key,copy]:[asset.key]).map(key=>{
+              const lane=nextWriter++%receiveConcurrency;
+              const write=writers[lane].then(async()=>{await this.env.MEDIA.put(key,bytes,{...(operation.prepared?{sha256:media.sha256}:{}),httpMetadata:{contentType:media.mimeType},customMetadata:key===asset.key?{sha256:media.sha256,deliverySource}:{sha256:media.sha256}});});
+              writers[lane]=write.catch(()=>{});
+              return write;
+            }));
+            for(const write of writes)if(write.status==='rejected')throw write.reason;
+            if(copy)staged!.add(copy);
+          }
+          // Coalesce only work already finished while waiting for the lock.
+          // A slow sibling must never delay a durable progress update.
+          ready.push({media,asset});
+          await checkpoint();
+        };
+        let transfers=batch;
         // Pre-confirmation writes are not receive checkpoints. Require both
         // files and a fresh attestation against the exact frozen revision.
         const prepared=new Set<string>();
@@ -272,34 +298,19 @@ export class MaterialsService {
             }
             await checkpoint();
           };
-          checkReceiveResults(await Promise.allSettled([verifyGroup(batch.slice(0,verifyGroupSize)),verifyGroup(batch.slice(verifyGroupSize))]));
+          // A missing pair uses its own authenticated source read. Overlap it
+          // with the two attestations within the same request and byte limits.
+          // Keep larger fallback waves intact to avoid adding a transfer round.
+          const missing=batch.length-prepared.size;
+          const early=indexedPairs&&prepared.size&&missing>0&&missing<=receiveConcurrency-2&&Date.now()<deadline
+            ?batch.filter(item=>!prepared.has(item.media.id)):[];
+          checkReceiveResults(await Promise.allSettled([
+            verifyGroup(batch.slice(0,verifyGroupSize)),verifyGroup(batch.slice(verifyGroupSize)),...early.map(receive),
+          ]));
+          transferBudget-=early.length;
+          // A rejected optional attestation still needs the original callback.
+          transfers=batch.filter(item=>!prepared.has(item.media.id)&&!early.includes(item));
         }
-        const receive=async({media,asset}:typeof batch[number])=>{
-          const saved=operation.prepared?undefined:originals?originals.get(asset.key):await this.env.MEDIA.head(asset.key);
-          if(!saved||saved.customMetadata?.sha256!==media.sha256||saved.size!==media.bytes){
-            let bytes=gallery?.has(media.id)?await readStagedMedia(this.env,input,media):undefined;
-            if(bytes&&!await (verification??=verifySources(mediaIds)))bytes=undefined;
-            const deliverySource=bytes?'staged':'callback';
-            if(!bytes){
-              const response=await prRequest(this.env,'/api/web-radar/service/material-assets',{userId:principal.userId,workspaceId:principal.workspaceId,materialsId:input.source.materialsId,revision:input.source.revision,assetId:media.sourceAssetId,expectedVersion:media.sourceVersion,expectedSha256:media.sha256});
-              bytes=await checkedMaterialsMedia(response,media);
-            }
-            const copy=references?.has(asset.id)?websiteResultAssetKey(operation.projectId,1,asset.id):undefined;
-            const writes=await Promise.allSettled((copy?[asset.key,copy]:[asset.key]).map(key=>{
-              const lane=nextWriter++%receiveConcurrency;
-              const write=writers[lane].then(async()=>{await this.env.MEDIA.put(key,bytes,{...(operation.prepared?{sha256:media.sha256}:{}),httpMetadata:{contentType:media.mimeType},customMetadata:key===asset.key?{sha256:media.sha256,deliverySource}:{sha256:media.sha256}});});
-              writers[lane]=write.catch(()=>{});
-              return write;
-            }));
-            for(const write of writes)if(write.status==='rejected')throw write.reason;
-            if(copy)staged!.add(copy);
-          }
-          // Coalesce only work already finished while waiting for the lock.
-          // A slow sibling must never delay a durable progress update.
-          ready.push({media,asset});
-          await checkpoint();
-        };
-        const transfers=batch.filter(item=>!prepared.has(item.media.id));
         transferBudget-=transfers.length;
         for(let start=0;start<transfers.length;start+=receiveConcurrency){
           if((start||prepared.size)&&Date.now()>=deadline)break;
