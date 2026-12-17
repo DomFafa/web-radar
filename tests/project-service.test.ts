@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync, readdirSync } from 'node:fs';
+import { loadWebsiteResult, renderWebsiteResult, saveWebsiteResult, websiteResultKey } from '../src/worker/website-results';
 import { createIntegrationApp } from '../src/worker/integration';
 import { DomainService } from '../src/worker/domain-service';
 import { DomainStore } from '../src/worker/domain-store';
@@ -145,6 +146,46 @@ describe('Product Radar private project service', () => {
     const asset = await call(project.id, 'assets/' + id); expect(asset.status).toBe(200); expect(asset.headers.get('Cache-Control')).toBe('no-store'); expect(new Uint8Array(await asset.arrayBuffer())).toEqual(materialsPng);
     expect(await store.list('jobs')).toHaveLength(0); expect(await store.list('releases')).toHaveLength(0); expect(providers.publish).not.toHaveBeenCalled(); expect(providers.resolveHostingTarget).not.toHaveBeenCalled();
   });
+  it('reads an archived contact page and original images with one live permission check per request', async () => {
+    const p = await accepted(), expectedVersion = p.version;
+    const assets = await store.list<Asset>('assets', 'project_id=?', [p.id]);
+    await saveWebsiteResult(env, p, await renderWebsiteResult(p), assets);
+    const archive = (await loadWebsiteResult(env, p.id, expectedVersion))!;
+    const ids = archive.assets.slice(0, 2).map(a => a.id);
+    expect(ids).toHaveLength(2);
+    const coordinator = vi.spyOn(env.COORDINATOR, 'getByName');
+    vi.mocked(fetch).mockClear();
+    const page = await call(p.id, 'preview', { page: 'contact', productId: 'p1', expectedVersion });
+    expect(page.headers.get('Server-Timing')).toContain('wr-preview-direct');
+    expect(await page.json()).toMatchObject({ page: 'contact', productId: 'p1', mediaBatchSize: 5 });
+    const get = vi.spyOn(env.MEDIA, 'get');
+    const read = () => call(p.id, 'preview-media', { ids, expectedVersion });
+    const response = await read();
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    const form = await response.formData();
+    for (const id of ids) expect(new Uint8Array(await (form.get(id) as File).arrayBuffer())).toEqual(materialsPng);
+    expect(get).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const input of [{ ids }, { ids: [ids[0], ids[0]], expectedVersion }, { ids: [...ids,'a','b','c','d'], expectedVersion }])
+      expect((await call(p.id, 'preview-media', input)).status).toBe(400);
+    expect((await call(p.id, 'preview-media', { ids: [ids[0], 'foreign'], expectedVersion })).status).toBe(404);
+    expect((await call(p.id, 'preview-media', { ids, expectedVersion: 2 })).status).toBe(404);
+    const record = objects.get(websiteResultKey(p.id, expectedVersion))!;
+    archive.assets[0].size = 4 * 1024 * 1024;
+    record.bytes = new TextEncoder().encode(JSON.stringify(archive));
+    expect((await read()).status).toBe(413);
+    archive.assets[0].key = 'other-project';
+    record.bytes = new TextEncoder().encode(JSON.stringify(archive));
+    expect((await read()).status).toBe(404);
+    get.mockClear();
+    revoked = true;
+    expect((await read()).status).toBe(403);
+    expect((await call(p.id, 'preview', { page: 'contact', expectedVersion })).status).toBe(403);
+    expect(get).not.toHaveBeenCalled();
+    expect(coordinator).not.toHaveBeenCalled();
+    expect(providers.publish).not.toHaveBeenCalled();
+  });
   it('avoids a redundant context round trip while measuring private preview phases', async () => {
     const p = await accepted(); vi.mocked(fetch).mockClear();
     const response = await call(p.id, 'preview'); expect(response.status).toBe(200);
@@ -266,6 +307,18 @@ describe('Product Radar private project service', () => {
     expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/context'))).toHaveLength(1);
     expect(coordinator).not.toHaveBeenCalled(); expect(providers.publish).not.toHaveBeenCalled(); expect(providers.resolveHostingTarget).not.toHaveBeenCalled();
     expect({ projects: await store.list('projects'), jobs: await store.list('jobs'), releases: await store.list('releases') }).toEqual(records);
+  });
+  it('keeps binding-heavy unpublished rows small and reads full published drafts for comparison', async () => {
+    const { p } = await largeProject();
+    const published = { ...p, id: crypto.randomUUID(), publishedReleaseId: crypto.randomUUID() };
+    await store.insert('projects', published).run();
+    const rows = await store.statusProjects([p.id, published.id]);
+    expect(JSON.stringify(rows.get(p.id)).length).toBeLessThan(JSON.stringify(p).length / 2);
+    expect(rows.get(published.id)).toEqual({ value: published });
+    const expected = await (await call(p.id, 'status')).json();
+    const result: any = await (await post('/projects/status-batch', { projectIds: [p.id] })).json();
+    expect(result.items).toEqual([{projectId: p.id, status: 200, value: expected}]);
+    expect(await store.one<Project>('projects', p.id)).toEqual(p);
   });
   it('keeps batch project ACL, materials and read failures per item without dropping successful peers', async () => {
     const p = await accepted(); current.workspaceRole = 'member';

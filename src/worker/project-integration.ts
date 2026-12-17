@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { HonoEnv } from './env';
 import { currentMaterialsPrincipal, verifyMaterialsSecret } from './materials-auth';
 import { ApiError, jsonBody } from './http';
+import { readArchivedPreview } from './project-service-preview';
 import { readProjectServiceStatus, readProjectServiceStatusBatch } from './project-service-status';
 
 const identity = z.object({ userId: z.string().min(1).max(200), workspaceId: z.string().min(1).max(200) });
@@ -15,6 +16,10 @@ const preview = base.extend({
   productId: z.string().min(1).max(200).optional(),
   expectedVersion: version.optional(),
   proxyBasePath: z.string().max(500).regex(/^\/api\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/).optional(),
+});
+const previewMedia = base.extend({
+  expectedVersion: version,
+  ids: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,200}$/)).min(2).max(5).refine(ids => new Set(ids).size === ids.length),
 });
 const publish = base.extend({ requestId: z.string().min(4).max(120).regex(/^[\w-]+$/), expectedVersion: version });
 const refresh = publish.extend({ expectedPublishedReleaseId: z.uuid() });
@@ -42,14 +47,14 @@ export function registerProjectIntegration(app: Hono<HonoEnv>) {
     result.headers.set('X-Robots-Tag', 'noindex, nofollow');
     return result;
   });
-  for (const action of ['status', 'preview', 'publish', 'refresh-publication', 'publication-status', 'assets/:assetId'] as const) {
+  for (const action of ['status', 'preview', 'preview-media', 'publish', 'refresh-publication', 'publication-status', 'assets/:assetId'] as const) {
     app.post('/projects/:projectId/' + action, async c => {
       await verifyMaterialsSecret(c.req.raw, c.env);
       const projectId = c.req.param('projectId')!;
       const assetId = c.req.param('assetId');
       if (!z.uuid().safeParse(projectId).success || (assetId && !/^[A-Za-z0-9_-]{1,200}$/.test(assetId)))
         throw new ApiError(400, 'invalid_project_service', '项目或素材标识无效。');
-      const schema = action === 'preview' ? preview : action === 'publish' ? publish : action === 'refresh-publication' ? refresh : action === 'publication-status' ? publication : assetId || action === 'status' ? versionedRead : base;
+      const schema = action === 'preview-media' ? previewMedia : action === 'preview' ? preview : action === 'publish' ? publish : action === 'refresh-publication' ? refresh : action === 'publication-status' ? publication : assetId || action === 'status' ? versionedRead : base;
       const parsed = schema.safeParse(await jsonBody(c.req.raw, 4096));
       if (!parsed.success) throw new ApiError(400, 'invalid_project_service', '项目服务参数无效。');
       const { principal: identity, ...options } = parsed.data;
@@ -61,15 +66,18 @@ export function registerProjectIntegration(app: Hono<HonoEnv>) {
       if (assetId && c.req.header('Range')) headers.set('Range', c.req.header('Range')!);
       // Read operations stay GET internally, so preview/status never start background work.
       const mutating = action === 'publish' || action === 'refresh-publication';
-      if (!mutating) for (const [key, value] of Object.entries(options)) url.searchParams.set(key, String(value));
+      if (!mutating && action !== 'preview-media') for (const [key, value] of Object.entries(options)) url.searchParams.set(key, String(value));
       const statusRead = action === 'status' || action === 'publication-status';
-      const response = statusRead ? await readProjectServiceStatus(c.env, principal, projectId, action, url.searchParams)
+      const direct = (action === 'preview' || action === 'preview-media') && 'expectedVersion' in options && typeof options.expectedVersion === 'number'
+        ? await readArchivedPreview(c.env, principal, projectId, options.expectedVersion, url.searchParams, 'ids' in options && Array.isArray(options.ids) ? options.ids : undefined)
+        : undefined;
+      const response = direct ?? (statusRead ? await readProjectServiceStatus(c.env, principal, projectId, action, url.searchParams)
         : await c.env.COORDINATOR.getByName('global').fetch(new Request(url, {
         method: mutating ? 'POST' : 'GET', headers,
         body: mutating ? JSON.stringify(options) : undefined,
-      }));
+      })));
       const result = new Response(response.body, response);
-      result.headers.append('Server-Timing', `wr-auth;dur=${(coordinatorStarted - authStarted).toFixed(1)}, ${statusRead ? 'wr-status-direct' : 'wr-coordinator'};dur=${(performance.now() - coordinatorStarted).toFixed(1)}`);
+      result.headers.append('Server-Timing', `wr-auth;dur=${(coordinatorStarted - authStarted).toFixed(1)}, ${direct ? 'wr-preview-direct' : statusRead ? 'wr-status-direct' : 'wr-coordinator'};dur=${(performance.now() - coordinatorStarted).toFixed(1)}`);
       result.headers.set('Cache-Control', 'no-store');
       result.headers.set('X-Robots-Tag', 'noindex, nofollow');
       return result;

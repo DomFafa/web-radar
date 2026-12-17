@@ -1,4 +1,4 @@
-import { isProductNativeEnhancedRevision } from '../../../shared/product-native-materials';
+import { isProductAboutCollectionRevision, isProductNativeEnhancedRevision } from '../../../shared/product-native-materials';
 import type { Draft, Product } from '../../../shared/model';
 import { displayProducts } from '../../../shared/product-display';
 import { materialImage } from '../../materials-render';
@@ -63,7 +63,10 @@ export function renderMelloProductSite(draft: Draft, options: RenderOptions): st
   const palette = materials.visual.palette;
   const color = (value: string, fallback: string) => /^#[a-f\d]{6}$/i.test(value) ? value : fallback;
   const variables = `--accent:${color(palette.primary, '#78bf30')};--black:${color(palette.text, '#284010')};--white:${color(palette.background, '#e9ebdf')};--mp-surface:${color(palette.surface, '#f3f4eb')};--black-opacity--80:${color(palette.mutedText, '#56624c')};`;
-  return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(text(`${page}-seo-title`) || draft.company.name)}</title><meta name="description" content="${esc(text(`${page}-seo-description`))}">${options.preview ? '<meta name="robots" content="noindex,nofollow">' : ''}<style>${melloStyles}\n${productStyles}${enhanced ? melloEnhancedNavigation : ''}</style></head><body class="mello-coffee wr-mello-products" data-template="mello-coffee" data-wr-materials-revision="${esc(materials.contractRevision)}" style="${variables}">${header}<main id="main">${body}</main>${closing}${footer}</body></html>`;
+  const inquiryStyles = page === 'contact' && isProductAboutCollectionRevision(draft.template, materials.contractRevision)
+    ? '.wr-mello-products .honeypot{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);pointer-events:none}'
+    : '';
+  return `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(text(`${page}-seo-title`) || draft.company.name)}</title><meta name="description" content="${esc(text(`${page}-seo-description`))}">${options.preview ? '<meta name="robots" content="noindex,nofollow">' : ''}<style>${melloStyles}\n${productStyles}${enhanced ? melloEnhancedNavigation : ''}${inquiryStyles}</style></head><body class="mello-coffee wr-mello-products" data-template="mello-coffee" data-wr-materials-revision="${esc(materials.contractRevision)}" style="${variables}">${header}<main id="main">${body}</main>${closing}${footer}</body></html>`;
 }
 
 const melloEnhancedNavigation = `

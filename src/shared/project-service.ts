@@ -55,4 +55,5 @@ export interface ProjectServicePreview {
   productId?: string;
   proxyBasePath: string;
   assetBaseUrl: string;
+  mediaBatchSize?: 5;
 }

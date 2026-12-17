@@ -4,8 +4,7 @@ import { writeBusiness } from '../shared/access';
 import { ProductIdentitySchema } from '../shared/product-identity';
 import { blocksModeChange, buildMode } from '../shared/build-mode';
 import { MaterialsService } from './materials-service';
-import type { ProjectServicePreview } from '../shared/project-service';
-import { projectPreviewHtml, projectPreviewPrepareForDraft, projectPreviewRuntimeForDraft } from './project-preview';
+import { projectServiceOrigin, projectServicePreview } from './project-service-preview';
 import { currentMaterialsPrincipal } from './materials-auth';
 import { materialsImageAssetIds, validateMaterialsDraft } from './materials-draft';
 import { siteContacts } from '../shared/site-contacts';
@@ -769,25 +768,7 @@ export class DomainService {
       return this.assetResponse(request, asset);
     }
     if (action === 'preview' && request.method === 'GET') {
-      const draft = project.draft, lang = (url.searchParams.get('lang') || draft.languages[0]) as Language;
-      const page = (url.searchParams.get('page') || 'home') as DesignPage;
-      const productId = url.searchParams.get('productId') || draft.primaryProductId;
-      requireCondition(draft.languages.includes(lang), 400, 'invalid_language', '没有配置这种网站语言。');
-      requireCondition(plannedPages(draft).includes(page), 400, 'invalid_page', '页面不存在。');
-      requireCondition(draft.products.some(p => p.id === productId), 400, 'invalid_product', '没有配置这个产品。');
-      const proxyBasePath = url.searchParams.get('proxyBasePath') || `/api/web-radar/projects/${project.id}`;
-      const renderStarted = performance.now();
-      const html = archived ? archived.pages[siteFilePath(lang, page, productId)] : await this.renderPage(draft, { projectId: project.id, page, lang, productId,
-        assetUrl: id => `${proxyBasePath}/assets/${encodeURIComponent(id)}`, inquiryUrl: '#', preview: true });
-      const htmlStarted = performance.now();
-      const prepareRuntime = projectPreviewPrepareForDraft(draft);
-      const response: ProjectServicePreview = { schemaVersion: 'wr-project-service-v1', projectId: project.id,
-        projectVersion: project.version, page, lang, productId, proxyBasePath, assetBaseUrl: this.origin(), runtime: projectPreviewRuntimeForDraft(draft),
-        ...(prepareRuntime ? { prepareRuntime } : {}),
-        html: projectPreviewHtml(html, proxyBasePath, this.origin(), { page, lang, productId, expectedVersion: project.version }) };
-      const result = json(response);
-      result.headers.set('Server-Timing', `wr-render;dur=${(htmlStarted - renderStarted).toFixed(1)}, wr-html;dur=${(performance.now() - htmlStarted).toFixed(1)}`);
-      return result;
+      return projectServicePreview(project, url.searchParams, this.origin(), archived ?? (options => this.renderPage(project.draft, options)));
     }
     if (action === 'publish' && request.method === 'POST') {
       const job = await this.publish(project, principal, await this.body(request), false);
@@ -2492,23 +2473,7 @@ export class DomainService {
     }
     throw new DomainError(404, 'not_found', '接口不存在。');
   }
-  private origin(): string {
-    let url: URL;
-    try {
-      url = new URL(this.env.APP_ORIGIN ?? '');
-    } catch {
-      throw new DomainError(503, 'origin_unconfigured', '尚未配置 Web Radar 公开地址。');
-    }
-    requireCondition(
-      url.origin === this.env.APP_ORIGIN &&
-        (url.protocol === 'https:' ||
-          (testMode(this.env) && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))),
-      503,
-      'origin_unconfigured',
-      'Web Radar 公开地址配置无效。',
-    );
-    return url.origin;
-  }
+  private origin(): string { return projectServiceOrigin(this.env); }
   private async signingKey(): Promise<CryptoKey> {
     const secret =
       this.env.ASSET_SIGNING_KEY ??

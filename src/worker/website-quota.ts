@@ -29,10 +29,10 @@ export class WebsiteQuota {
     const row = await this.env.DB.prepare('SELECT result FROM idempotency WHERE scope=? AND request_id=?').bind(prefix + scope, id).first<{ result: string }>();
     return row ? JSON.parse(row.result) : undefined;
   }
-  async intent(principal: Principal, scope: string, id: string, fingerprint: string, pricing: {productCount?: number; deferred?: boolean} = {}): Promise<WebsiteCreation> {
+  async intent(principal: Principal, scope: string, id: string, fingerprint: string, pricing: {productCount?: number; deferred?: boolean} = {}, preparedProjectId?: string): Promise<WebsiteCreation> {
     const existing = await this.store.idempotent<WebsiteCreation>(prefix + scope, id, fingerprint);
     if (existing) return existing;
-    const claim: WebsiteCreation = { sourceScope: scope, requestId: id, projectId: crypto.randomUUID(), userId: principal.userId, workspaceId: principal.workspaceId, ...pricing, state: 'new' };
+    const claim: WebsiteCreation = { sourceScope: scope, requestId: id, projectId: preparedProjectId ?? crypto.randomUUID(), userId: principal.userId, workspaceId: principal.workspaceId, ...pricing, state: 'new' };
     try { await this.store.remember(prefix + scope, id, fingerprint, claim).run(); }
     catch (error) {
       const durable = await this.store.idempotent<WebsiteCreation>(prefix + scope, id, fingerprint);

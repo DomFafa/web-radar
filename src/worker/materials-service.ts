@@ -9,20 +9,34 @@ import type { AppEnv } from './env';
 import { ApiError, canonical, sha256 } from './http';
 import { currentMaterialsPrincipal } from './materials-auth';
 import { checkedMaterialsMedia } from './materials-media';
+import { claimPreparedProject, discardUnusedPairs, matchesPreparedMedia, preparedAssetId } from './materials-preparation';
+import { readStagedMedia } from './materials-staging';
 import { prRequest } from './product-radar';
-import { canManage, defaultDraft, expectedVersion, validateDraft } from './domain';
+import { assetReferences, canManage, defaultDraft, expectedVersion, validateDraft } from './domain';
 import { DomainStore } from './domain-store';
 import { WebsiteQuota } from './website-quota';
-import { renderWebsiteResult, saveWebsiteResult } from './website-results';
+import { indexMaterialAssets, renderWebsiteResult, saveWebsiteResult, websiteResultAssetKey, websiteResultKey } from './website-results';
 
 interface Operation {
   receipt:MaterialsReceipt;principal:Principal;projectId:string;snapshotKey:string;
   assets:Record<string,Asset>;createdAt:string;expiresAt:number;cleaned?:boolean;
+  // Only pending paired deliveries use these IDs. A previous receiver sees an
+  // empty assets map and can rebuild its own index-based IDs on rollback.
+  prepared?:string[];
 }
 interface Hooks {lock<T>(fn:()=>Promise<T>):Promise<T>;schedule(time:number):Promise<void>}
 const receiveConcurrency=4,receiveTickLimit=32,receiveTickMs=10_000,receiveBatchBytes=20*1024*1024;
+const verifyGroupSize=8,preparedTickLimit=48;
+function checkReceiveResults(results:PromiseSettledResult<void>[]){
+  // Settle all siblings before cleanup. A permanent error must not become
+  // retryable just because another request failed first.
+  const errors=results.filter((result):result is PromiseRejectedResult=>result.status==='rejected').map(result=>result.reason);
+  if(errors.length)throw errors.find(error=>error instanceof Error&&'status'in error&&'code'in error&&Number(error.status)<500&&Number(error.status)!==429)??errors[0];
+}
 const time=()=>new Date().toISOString();
 const scopeFor=async(p:Principal)=>'materials:'+await sha256(canonical([p.userId,p.workspaceId]));
+const materialAssetPrefix=(submissionId:string)=>`materials-${submissionId}-`;
+const materialAssetId=(submissionId:string,index:number)=>materialAssetPrefix(submissionId)+index;
 /** Display equivalence survives an import only while every relevant visual is unchanged.
  * Asset IDs change between receipts, so compare verified bytes and binding positions. */
 function productVisualFingerprint(draft:Draft,productId:string,hashes:Map<string,string|undefined>):string|undefined{
@@ -65,6 +79,12 @@ export class MaterialsService {
     return row?{fingerprint:row.fingerprint,operation:JSON.parse(row.result)}:undefined;
   }
   private update(scope:string,operation:Operation){return this.env.DB.prepare('UPDATE idempotency SET result=? WHERE scope=? AND request_id=?').bind(JSON.stringify(operation),scope,operation.receipt.submissionId);}
+  private async pendingCreation(scope:string,operation:Operation){
+    const claim=await this.websiteQuota.find(scope,operation.receipt.submissionId);
+    if(claim?.productCount&&(claim.state!=='reserved'||claim.projectId!==operation.projectId))
+      throw new ApiError(409,'website_quota_rejected','网站创建状态已变化，请重试原创建请求。');
+    return claim;
+  }
   private async target(principal:Principal,input:MaterialsSubmission):Promise<Project|undefined>{
     if(input.target.mode==='create')return;
     const project=await this.store.one<Project>('projects',input.target.projectId);
@@ -101,11 +121,12 @@ export class MaterialsService {
     const issues=validateMaterialsPositions(input.materials);
     if(issues.length)throw new ApiError(issues.some(i=>i.code==='contract_revision_conflict')?409:422,issues[0].code,issues[0].message);
     const target=await this.target(principal,input);
-    const claim=target?undefined:await this.websiteQuota.intent(principal,scope,input.submissionId,fingerprint,{productCount:input.materials.products.length});
+    const preparedId=target?undefined:await claimPreparedProject(this.env,input);
+    const claim=target?undefined:await this.websiteQuota.intent(principal,scope,input.submissionId,fingerprint,{productCount:input.materials.products.length},preparedId);
     if(claim)await this.websiteQuota.reserve(claim);
     const projectId=target?.id||claim!.projectId;
     const snapshotKey=`materials/${scope.slice(10)}/${input.submissionId}/confirmed.json`;
-    const operation:Operation={principal,projectId,snapshotKey,createdAt:time(),expiresAt:Date.now()+7*24*3600*1000,assets:{},receipt:{schemaVersion:'wr-materials-receipt-v1',submissionId:input.submissionId,state:'receiving',contentSha256:digest,receivedMedia:0,totalMedia:input.materials.media.length,autoPublish:false}};
+    const operation:Operation={principal,projectId,snapshotKey,...(preparedId===projectId?{prepared:[]}:{}),createdAt:time(),expiresAt:Date.now()+7*24*3600*1000,assets:{},receipt:{schemaVersion:'wr-materials-receipt-v1',submissionId:input.submissionId,state:'receiving',contentSha256:digest,receivedMedia:0,totalMedia:input.materials.media.length,autoPublish:false}};
     await this.env.MEDIA.put(snapshotKey,JSON.stringify(input),{httpMetadata:{contentType:'application/json'}});
     try{await this.store.remember(scope,input.submissionId,fingerprint,operation).run();}catch(error){
       const durable=await this.read(scope,input.submissionId);
@@ -131,7 +152,7 @@ export class MaterialsService {
     const operations=rows.results.map(r=>({scope:r.scope,operation:JSON.parse(r.result)as Operation}));
     for(const {scope,operation}of operations){
       if(operation.expiresAt<Date.now()){
-        await this.cleanup(operation);operation.cleaned=true;operation.receipt={...operation.receipt,state:'failed',retryable:false,error:{code:'submission_expired',message:'未完成的资料接收已过期，请重新确认并提交。'}};
+        await this.cleanup(scope,operation);operation.cleaned=true;operation.receipt={...operation.receipt,state:'failed',retryable:false,error:{code:'submission_expired',message:'未完成的资料接收已过期，请重新确认并提交。'}};
         await this.update(scope,operation).run();
         await this.hooks.lock(async()=>{const claim=await this.websiteQuota.find(scope,operation.receipt.submissionId);if(claim)await this.websiteQuota.release(claim);}).catch(()=>{});
       }
@@ -146,33 +167,138 @@ export class MaterialsService {
       const source=await this.env.MEDIA.get(operation.snapshotKey);
       if(!source)throw new ApiError(409,'materials_snapshot_missing','已确认资料快照不存在。');
       const input=materialsSubmissionSchema.parse(JSON.parse(await source.text()));
-      const pending=input.materials.media.map((media,index)=>({media,index})).filter(({media})=>!operation.assets[media.id]);
-      let offset=0;
-      while(offset<pending.length&&offset<receiveTickLimit&&(offset===0||Date.now()<deadline)){
+      // A previous binary may already have checkpointed ordinary assets.
+      if(operation.prepared&&Object.keys(operation.assets).length)delete operation.prepared;
+      const incoming=await Promise.all(input.materials.media.map(async(media,index)=>{
+        const id=operation.prepared ? await preparedAssetId(operation.projectId,media) : materialAssetId(input.submissionId,index);
+        const key=`projects/${operation.projectId}/assets/${id}`;
+        const asset:Asset={id,projectId:operation.projectId,key,contentType:media.mimeType,size:media.bytes,sha256:media.sha256,filename:`${media.id}.${media.mimeType.split('/')[1]}`,origin:'import',createdAt:operation.createdAt};
+        return {media,asset};
+      }));
+      // Only a reserved creation owns a new result namespace. Build its actual
+      // draft once, so unreferenced uploads don't become billed result assets.
+      const creation=input.target.mode==='create'?await this.pendingCreation(scope,operation):undefined;
+      const draftForCreate=creation?.productCount
+        ?draftFromMaterials(input,Object.fromEntries(incoming.map(({media,asset})=>[media.id,asset]))):undefined;
+      const references=draftForCreate?new Set(assetReferences(draftForCreate)):undefined;
+      const staged=references?new Set<string>():undefined;
+      const gallery=!operation.prepared&&creation?.productCount&&input.source.revision===1
+        ?new Set(input.materials.products.flatMap(product=>product.galleryMediaIds)):undefined;
+      const delivered=new Set(operation.prepared??Object.keys(operation.assets));
+      const pending=incoming.filter(({media})=>!delivered.has(media.id));
+      // Never re-read a previous checkpoint or include a later batch which
+      // might not start before this tick expires.
+      const verifySources=async(mediaIds:string[])=>{
+        try{
+          const response=await prRequest(this.env,'/api/web-radar/service/material-assets/verify',{
+            userId:principal.userId,workspaceId:principal.workspaceId,...input.source,
+            submissionId:input.submissionId,contentSha256:input.confirmation.contentSha256,mediaIds,...(operation.prepared?{prepared:true}:{}),
+          });
+          await response.body?.cancel();
+          return response.status===204;
+        }catch(error){
+          // A previous sender rejects the optional subset with 400. Use its
+          // individually authenticated route, never an unverified upload.
+          if(error instanceof ApiError&&(error.status===400||error.status===404||error.status>=500))return false;
+          throw error;
+        }
+      };
+      const [originals,copies]=creation?.productCount&&pending.length>receiveConcurrency
+        ?await Promise.all([
+          indexMaterialAssets(this.env,`projects/${operation.projectId}/assets/${operation.prepared?'':materialAssetPrefix(input.submissionId)}`),
+          operation.prepared?indexMaterialAssets(this.env,websiteResultAssetKey(operation.projectId,1,'')):undefined,
+        ]):[];
+      // A complete listing with native checksums needs no per-file reads.
+      // Missing pairs still consume the original authenticated transfer budget.
+      const indexedPairs=operation.prepared&&originals&&copies&&
+        [...originals.values(),...copies.values()].every(file=>file.checksums?.sha256);
+      const tickLimit=indexedPairs?preparedTickLimit:receiveTickLimit;
+      const batchLimit=operation.prepared?(indexedPairs?2:1)*verifyGroupSize:receiveConcurrency;
+      let offset=0,transferBudget=receiveTickLimit;
+      while(offset<pending.length&&offset<tickLimit&&transferBudget>0&&(offset===0||Date.now()<deadline)){
         const batch:typeof pending=[];let bytes=0;
+        const limit=Math.min(batchLimit,transferBudget,tickLimit-offset);
         // Limit both buffered image bytes and work per tick; large images receive alone.
-        while(offset<pending.length&&offset<receiveTickLimit&&batch.length<receiveConcurrency){
+        while(offset<pending.length&&batch.length<limit){
           const next=pending[offset];if(batch.length&&bytes+next.media.bytes>receiveBatchBytes)break;
           batch.push(next);bytes+=next.media.bytes;offset++;
         }
-        const results=await Promise.allSettled(batch.map(async({media,index})=>{
-          const assetId=`materials-${input.submissionId}-${index}`,key=`projects/${operation.projectId}/assets/${assetId}`;
-          const saved=await this.env.MEDIA.head(key);
-          if(!saved||saved.customMetadata?.sha256!==media.sha256||saved.size!==media.bytes){
-            const response=await prRequest(this.env,'/api/web-radar/service/material-assets',{userId:principal.userId,workspaceId:principal.workspaceId,materialsId:input.source.materialsId,revision:input.source.revision,assetId:media.sourceAssetId,expectedVersion:media.sourceVersion,expectedSha256:media.sha256});
-            const bytes=await checkedMaterialsMedia(response,media);
-            await this.env.MEDIA.put(key,bytes,{httpMetadata:{contentType:media.mimeType},customMetadata:{sha256:media.sha256}});
+        // Paired writes share the same verified buffer and the existing four
+        // write slots. Settle both sides even if one fails before cleanup.
+        const writers=Array.from({length:receiveConcurrency},()=>Promise.resolve());
+        let nextWriter=0;
+        const ready:typeof batch=[];
+        const mediaIds=batch.filter(({media})=>gallery?.has(media.id)).map(({media})=>media.id);
+        let verification:Promise<boolean>|undefined;
+        const checkpoint=()=>this.hooks.lock(async()=>{
+          if(!ready.length)return;
+          for(const item of ready.splice(0)){
+            if(operation.prepared)operation.prepared.push(item.media.id);
+            else operation.assets[item.media.id]=item.asset;
           }
-          await this.hooks.lock(async()=>{
-            operation.assets[media.id]={id:assetId,projectId:operation.projectId,key,contentType:media.mimeType,size:media.bytes,sha256:media.sha256,filename:`${media.id}.${media.mimeType.split('/')[1]}`,origin:'import',createdAt:operation.createdAt};
-            operation.receipt.receivedMedia=Object.keys(operation.assets).length;
-            await this.update(scope,operation).run();
-          });
-        }));
-        // Finish every copy/checkpoint before failure or cleanup. A permanent error
-        // must not become retryable just because another request failed first.
-        const errors=results.filter((result):result is PromiseRejectedResult=>result.status==='rejected').map(result=>result.reason);
-        if(errors.length)throw errors.find(error=>error instanceof Error&&'status'in error&&'code'in error&&Number(error.status)<500&&Number(error.status)!==429)??errors[0];
+          operation.receipt.receivedMedia=operation.prepared?.length??Object.keys(operation.assets).length;
+          await this.update(scope,operation).run();
+        });
+        // Pre-confirmation writes are not receive checkpoints. Require both
+        // files and a fresh attestation against the exact frozen revision.
+        const prepared=new Set<string>();
+        if(operation.prepared){
+          for(let start=0;start<batch.length;start+=receiveConcurrency){
+            await Promise.all(batch.slice(start,start+receiveConcurrency).map(async({media,asset})=>{
+              if(!references?.has(asset.id))return;
+              const copy=websiteResultAssetKey(operation.projectId,1,asset.id);
+              if(await matchesPreparedMedia(this.env,asset.key,media,originals)&&await matchesPreparedMedia(this.env,copy,media,copies))
+                prepared.add(media.id);
+            }));
+          }
+          // At most two disjoint requests. Persist each successful subset as
+          // soon as it returns, even if the other is slow or needs a retry.
+          const verifyGroup=async(group:typeof batch)=>{
+            const matches=group.filter(item=>prepared.has(item.media.id));
+            if(!matches.length)return;
+            if(!await verifySources(matches.map(item=>item.media.id))){
+              for(const item of matches)prepared.delete(item.media.id);
+              return;
+            }
+            for(const item of matches){
+              staged!.add(websiteResultAssetKey(operation.projectId,1,item.asset.id));
+              ready.push(item);
+            }
+            await checkpoint();
+          };
+          checkReceiveResults(await Promise.allSettled([verifyGroup(batch.slice(0,verifyGroupSize)),verifyGroup(batch.slice(verifyGroupSize))]));
+        }
+        const receive=async({media,asset}:typeof batch[number])=>{
+          const saved=operation.prepared?undefined:originals?originals.get(asset.key):await this.env.MEDIA.head(asset.key);
+          if(!saved||saved.customMetadata?.sha256!==media.sha256||saved.size!==media.bytes){
+            let bytes=gallery?.has(media.id)?await readStagedMedia(this.env,input,media):undefined;
+            if(bytes&&!await (verification??=verifySources(mediaIds)))bytes=undefined;
+            const deliverySource=bytes?'staged':'callback';
+            if(!bytes){
+              const response=await prRequest(this.env,'/api/web-radar/service/material-assets',{userId:principal.userId,workspaceId:principal.workspaceId,materialsId:input.source.materialsId,revision:input.source.revision,assetId:media.sourceAssetId,expectedVersion:media.sourceVersion,expectedSha256:media.sha256});
+              bytes=await checkedMaterialsMedia(response,media);
+            }
+            const copy=references?.has(asset.id)?websiteResultAssetKey(operation.projectId,1,asset.id):undefined;
+            const writes=await Promise.allSettled((copy?[asset.key,copy]:[asset.key]).map(key=>{
+              const lane=nextWriter++%receiveConcurrency;
+              const write=writers[lane].then(async()=>{await this.env.MEDIA.put(key,bytes,{...(operation.prepared?{sha256:media.sha256}:{}),httpMetadata:{contentType:media.mimeType},customMetadata:key===asset.key?{sha256:media.sha256,deliverySource}:{sha256:media.sha256}});});
+              writers[lane]=write.catch(()=>{});
+              return write;
+            }));
+            for(const write of writes)if(write.status==='rejected')throw write.reason;
+            if(copy)staged!.add(copy);
+          }
+          // Coalesce only work already finished while waiting for the lock.
+          // A slow sibling must never delay a durable progress update.
+          ready.push({media,asset});
+          await checkpoint();
+        };
+        const transfers=batch.filter(item=>!prepared.has(item.media.id));
+        transferBudget-=transfers.length;
+        for(let start=0;start<transfers.length;start+=receiveConcurrency){
+          if((start||prepared.size)&&Date.now()>=deadline)break;
+          checkReceiveResults(await Promise.allSettled(transfers.slice(start,start+receiveConcurrency).map(receive)));
+        }
       }
       if(operation.receipt.receivedMedia===operation.receipt.totalMedia){
         const current=await currentMaterialsPrincipal(this.env,principal);
@@ -180,16 +306,17 @@ export class MaterialsService {
         await this.hooks.lock(async()=>{
           const target=await this.target(current,input);
           const previousAssets=target?.draft.productDisplayGroups?.length?await this.store.list<Asset>('assets','project_id=?',[target.id]):[];
-          const draft=draftFromMaterials(input,operation.assets,target?.draft,previousAssets);
+          const assets=operation.prepared?Object.fromEntries(incoming.map(({media,asset})=>[media.id,asset])):operation.assets;
+          const draft=draftForCreate??draftFromMaterials(input,assets,target?.draft,previousAssets);
           const project:Project={...(target||{id:operation.projectId,ownerId:current.userId,workspaceId:current.workspaceId,name:input.target.mode==='create'?input.target.name:'',version:0,createdAt:operation.createdAt,offline:false}),draft,version:(target?.version||0)+1,updatedAt:time(),materials:{submissionId:input.submissionId,source:input.source,contentSha256:operation.receipt.contentSha256,snapshotKey:operation.snapshotKey,acceptedAt:time()}};
           operation.receipt={...operation.receipt,state:'accepted',projectId:project.id,projectVersion:project.version,nextAction:'open-web-radar',entry:'prepared-materials'};
-          const claim=target?undefined:await this.websiteQuota.find(scope,input.submissionId);
+          const claim=target?undefined:await this.pendingCreation(scope,operation);
           if(claim?.productCount){
             const pages=await renderWebsiteResult(project);
-            claim.resultKey=await saveWebsiteResult(this.env,project,pages,Object.values(operation.assets));
+            claim.resultKey=await saveWebsiteResult(this.env,project,pages,Object.values(assets),staged);
             claim.resultVersion=project.version;
           }
-          await this.store.batch([target?this.store.update('projects',project):this.store.insert('projects',project),...Object.values(operation.assets).map(a=>this.store.insert('assets',a)),this.update(scope,operation),...(claim?[this.websiteQuota.statement(claim,'commit')]:[])]);
+          await this.store.batch([target?this.store.update('projects',project):this.store.insert('projects',project),...Object.values(assets).map(a=>this.store.insert('assets',a)),this.update(scope,{...operation,assets,prepared:undefined}),...(claim?[this.websiteQuota.statement(claim,'commit')]:[])]);
           if(claim)await this.websiteQuota.commit(claim);
         });
       }
@@ -201,16 +328,26 @@ export class MaterialsService {
       const known=error instanceof Error&&'status'in error&&'code'in error;
       const status=known?Number(error.status):503,code=known?String(error.code):'materials_receive_failed';
       operation.receipt={...operation.receipt,state:'failed',retryable:status>=500||status===429,error:{code,message:known?error.message:'资料接收暂时失败，可以重试。'}};
-      if(!operation.receipt.retryable){await this.cleanup(operation);operation.cleaned=true;await this.hooks.lock(async()=>{const claim=await this.websiteQuota.find(scope,operation.receipt.submissionId);if(claim)await this.websiteQuota.release(claim);}).catch(()=>{});}
+      if(!operation.receipt.retryable){await this.cleanup(scope,operation);operation.cleaned=true;await this.hooks.lock(async()=>{const claim=await this.websiteQuota.find(scope,operation.receipt.submissionId);if(claim)await this.websiteQuota.release(claim);}).catch(()=>{});}
       await this.hooks.lock(()=>this.update(scope,operation).run());
     }
     await this.hooks.schedule(Date.now()+1000);
   }
-  private async cleanup(operation:Operation){
-    const snapshot=await this.env.MEDIA.get(operation.snapshotKey);
-    const input=snapshot?materialsSubmissionSchema.parse(JSON.parse(await snapshot.text())):undefined;
-    // Include a successfully copied object whose progress write was interrupted.
-    const keys=input?.materials.media.map((_,index)=>`projects/${operation.projectId}/assets/materials-${operation.receipt.submissionId}-${index}`)||Object.values(operation.assets).map(a=>a.key);
+  private async cleanup(scope:string,operation:Operation){
+    // Include lost checkpoints and half-finished writes even when the snapshot
+    // is gone. Updates and settled creations never own disposable result keys.
+    const claim=await this.websiteQuota.find(scope,operation.receipt.submissionId);
+    if(claim&&(claim.state==='charged'||claim.state==='commit'||claim.projectId!==operation.projectId))return;
+    if(operation.prepared&&!Object.keys(operation.assets).length){
+      // Include superseded and half-finished pairs even after snapshot loss.
+      await discardUnusedPairs(this.env,operation.projectId);
+      await this.env.MEDIA.delete(claim?.productCount&&claim.state==='reserved'?[operation.snapshotKey,websiteResultKey(operation.projectId,1)]:operation.snapshotKey);
+      return;
+    }
+    const ids=Array.from({length:operation.receipt.totalMedia},(_,index)=>materialAssetId(operation.receipt.submissionId,index));
+    const keys=ids.map(id=>`projects/${operation.projectId}/assets/${id}`);
+    if(claim?.productCount&&claim.state==='reserved')
+      keys.push(websiteResultKey(operation.projectId,1),...ids.map(id=>websiteResultAssetKey(operation.projectId,1,id)));
     await this.env.MEDIA.delete([...keys,operation.snapshotKey]);
   }
 }

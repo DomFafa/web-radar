@@ -5,7 +5,7 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { build } from 'esbuild';
-import { parse, type DefaultTreeAdapterMap } from 'parse5';
+import { parse, serialize, type DefaultTreeAdapterMap } from 'parse5';
 import { describe, expect, it } from 'vitest';
 import type { Asset } from '../src/shared/model';
 import { renderSite } from '../src/templates';
@@ -88,6 +88,18 @@ describe.each(Object.entries(slots))('%s independent About collection', (id, slo
     expect(about.assetId).toMatch(/\/collection-\d\.svg$/);
     const homeSlots = new Set(profile.imageSlots.filter(slot => slot.page === 'home').map(slot => slot.id));
     expect(draft.materials!.imageBindings.filter(binding => homeSlots.has(binding.slotId)).every(home => home.assetId !== about.assetId)).toBe(true);
+  });
+
+  it('labels the public demo catalog and product inquiry links according to their destinations', () => {
+    const draft = materialsDemoDraft(getMaterialsTemplate(id, revision(id))!, 'en');
+    const options = { projectId: 'materials-demo', lang: 'en' as const, assetUrl: (id: string) => id, inquiryUrl: '', preview: true };
+    const productId = draft.products[2].id;
+    const detail = elements(parse(renderSite(draft, { ...options, page: 'detail', productId })));
+    const inquiry = detail.find(node => attr(node, 'href') === `../../contact/index.html?productId=${productId}`);
+    expect(inquiry && serialize(inquiry)).toContain('Get in touch');
+    const home = elements(parse(renderSite(draft, { ...options, page: 'home' })));
+    const catalog = home.find(node => attr(node, 'href') === 'catalog/index.html' && attr(node, 'data-wr-material-text') === 'primary-cta');
+    expect(catalog && serialize(catalog)).toContain('Explore the collection');
   });
 
   it('protects only the .5 About opening image on mobile, leaving other pages and the previous release unchanged', async () => {
