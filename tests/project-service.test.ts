@@ -296,12 +296,17 @@ describe('Product Radar private project service', () => {
     const records = { projects: await store.list('projects'), jobs: await store.list('jobs'), releases: await store.list('releases') };
     const coordinator = vi.spyOn(env.COORDINATOR, 'getByName');
     vi.mocked(fetch).mockClear(); vi.mocked(providers.resolveHostingTarget).mockClear();
-    const reads = vi.spyOn(env.DB, 'prepare');
+    const reads = vi.spyOn(env.DB, 'prepare'), batch = vi.spyOn(env.DB, 'batch');
     const response = await post('/projects/status-batch', { projectIds: projects.map(project => project.id) });
     const statusSql = reads.mock.calls.map(([sql]) => sql).filter(sql => /SELECT .*FROM (projects|jobs|releases)\b/s.test(sql));
     expect(statusSql.filter(sql => /FROM projects\b/.test(sql))).toHaveLength(1);
     expect(statusSql.filter(sql => /FROM jobs\b/.test(sql))).toHaveLength(1);
-    expect(statusSql.filter(sql => /FROM releases\b/.test(sql)).length).toBeLessThanOrEqual(1);
+    expect(statusSql.filter(sql => /FROM releases\b/.test(sql))).toHaveLength(1);
+    expect(statusSql).toHaveLength(2);
+    expect(batch).toHaveBeenCalledTimes(1);
+    expect(batch.mock.calls[0][0]).toHaveLength(2);
+    expect(response.headers.get('Server-Timing')).toMatch(/wr-status-publications;dur=[\d.]+/);
+    expect(response.headers.get('Server-Timing')).not.toMatch(/wr-status-(jobs|releases);/);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ schemaVersion: 'wr-project-status-batch-v1', items: projects.map((project, index) => ({ projectId: project.id, status: 200, value: expected[index] })) });
     expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/context'))).toHaveLength(1);
@@ -334,7 +339,7 @@ describe('Product Radar private project service', () => {
       rows.set(failed, { error: new ApiError(503, 'read_unavailable', 'Temporary read failure') });
       return rows;
     });
-    const jobs = vi.spyOn(DomainStore.prototype, 'statusLatestJobs');
+    const jobs = vi.spyOn(DomainStore.prototype, 'statusPublications');
     const response = await post('/projects/status-batch', { projectIds: ids });
     expect(response.status).toBe(200);
     const body: any = await response.json();
@@ -342,7 +347,7 @@ describe('Product Radar private project service', () => {
     expect(body.items[1]).toEqual({ projectId: p.id, status: 200, value: expected });
     expect(body.items[0].error).toEqual({ code: 'project_not_found', message: '项目不存在或没有访问权限。' });
     expect(body.items[2].error.code).toBe('materials_receipt_required'); expect(body.items[3].error.code).toBe('read_unavailable');
-    expect(jobs).toHaveBeenCalledExactlyOnceWith([p.id]);
+    expect(jobs).toHaveBeenCalledExactlyOnceWith([p.id], []);
     expect(await store.list('jobs')).toEqual([]); expect(await store.list('releases')).toEqual([]);
     expect(providers.publish).not.toHaveBeenCalled(); expect(providers.resolveHostingTarget).not.toHaveBeenCalled();
   });
@@ -353,6 +358,24 @@ describe('Product Radar private project service', () => {
     expect(response.status).toBe(403); expect(await response.json()).toMatchObject({ code: 'product_radar_unavailable' });
     expect(fetch).toHaveBeenCalledTimes(1); expect(one).not.toHaveBeenCalled();
     expect(providers.publish).not.toHaveBeenCalled(); expect(providers.resolveHostingTarget).not.toHaveBeenCalled();
+  });
+  it('checks the current local role and stops before reading projects on a disabled or missing member', async () => {
+    const p = await accepted(), peer = { ...p, id: crypto.randomUUID(), ownerId: 'peer' };
+    await store.insert('projects', peer).run();
+    current = { ...current, systemRole: 'user', workspaceRole: 'member' };
+    const request = () => post('/projects/status-batch', { projectIds: [peer.id] });
+    const member = env.DB.prepare('UPDATE wr_members SET role=?,status=? WHERE workspace_id=? AND user_id=?');
+    await member.bind('analyst', 'active', current.workspaceId, current.userId).run();
+    expect((await (await request()).json() as any).items[0].status).toBe(200);
+    await member.bind('member', 'active', current.workspaceId, current.userId).run();
+    expect((await (await request()).json() as any).items[0].status).toBe(404);
+    const projects = vi.spyOn(DomainStore.prototype, 'statusProjects');
+    await member.bind('admin', 'disabled', current.workspaceId, current.userId).run();
+    expect((await request()).status).toBe(403);
+    const empty = await env.DB.prepare('SELECT role,status FROM wr_members WHERE 0').all();
+    vi.spyOn(env.DB, 'batch').mockResolvedValueOnce([empty, empty]);
+    expect((await request()).status).toBe(503);
+    expect(projects).not.toHaveBeenCalled();
   });
   it('uses the current owner principal for every item and preserves super-admin cross-workspace access', async () => {
     const p = await accepted();
@@ -370,13 +393,36 @@ describe('Product Radar private project service', () => {
     await store.update('jobs', { ...first, status: 'succeeded' }).run();
     const latest: Job = { ...first, id: crypto.randomUUID(), status: 'failed', error: 'Latest publication failed' };
     await store.insert('jobs', latest).run();
-    const list = vi.spyOn(DomainStore.prototype, 'statusLatestJobs');
+    const list = vi.spyOn(DomainStore.prototype, 'statusPublications');
     const response = await post('/projects/status-batch', { projectIds: [p.id] });
     const body: any = await response.json();
     expect(body.items[0].value.publication).toMatchObject({ jobId: latest.id, status: 'failed', phase: 'failed', retryable: true, error: latest.error });
-    expect(list).toHaveBeenCalledExactlyOnceWith([p.id]);
-    const read = await list.mock.results[0].value;
+    expect(list).toHaveBeenCalledExactlyOnceWith([p.id], []);
+    const { jobs: read } = await list.mock.results[0].value;
     expect(read.size).toBe(1); expect(read.get(p.id)).toMatchObject({ value: { id: latest.id } });
+  });
+  it('compares a distinct active draft, reports the latest job release and isolates malformed jobs and releases', async () => {
+    const p = await accepted();
+    await call(p.id, 'publish', { requestId: crypto.randomUUID(), expectedVersion: p.version });
+    const [job] = await store.list<Job>('jobs'), [release] = await store.list<Release>('releases');
+    const active: Release = { ...release, id: crypto.randomUUID(), status: 'succeeded' };
+    await store.insert('releases', active).run();
+    p.publishedReleaseId = active.id;
+    await store.update('projects', p).run();
+    const badJob = { ...p, id: crypto.randomUUID() }, badRelease = { ...p, id: crypto.randomUUID(), publishedReleaseId: crypto.randomUUID() };
+    await store.insert('projects', badJob).run();
+    await store.insert('projects', badRelease).run();
+    await store.insert('jobs', { ...job, id: crypto.randomUUID(), projectId: badJob.id }).run();
+    await store.insert('releases', { ...active, id: badRelease.publishedReleaseId, projectId: badRelease.id }).run();
+    await env.DB.prepare("UPDATE jobs SET data='{' WHERE project_id=?").bind(badJob.id).run();
+    await env.DB.prepare("UPDATE releases SET data='{' WHERE id=?").bind(badRelease.publishedReleaseId).run();
+    const expected = await (await call(p.id, 'status')).json();
+    expect(expected).toMatchObject({ hasUnpublishedChanges: false, publishedVersion: active.draftVersion, publication: { releaseId: release.id } });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const response = await post('/projects/status-batch', { projectIds: [badJob.id, p.id, badRelease.id] });
+    const body: any = await response.json();
+    expect(body.items.map((item: any) => item.status)).toEqual([500, 200, 500]);
+    expect(body.items[1].value).toEqual(expected);
   });
   it('reads a bounded project cohort in one read without increasing concurrent storage requests', async () => {
     const p = await accepted(), ids = Array.from({ length: 24 }, () => crypto.randomUUID());
@@ -387,26 +433,26 @@ describe('Product Radar private project service', () => {
       active++; peak = Math.max(peak, active);
       try { await gate; return await original.call(this, input); } finally { active--; }
     });
-    const jobs = vi.spyOn(DomainStore.prototype, 'statusLatestJobs');
+    const jobs = vi.spyOn(DomainStore.prototype, 'statusPublications');
     const pending = post('/projects/status-batch', { projectIds: ids });
     await vi.waitFor(() => expect(projects).toHaveBeenCalledExactlyOnceWith(ids));
     expect(jobs).not.toHaveBeenCalled(); release();
     const response = await pending; expect(response.status).toBe(200);
     expect((await response.json() as any).items.map((item: any) => item.projectId)).toEqual(ids);
-    expect(peak).toBe(1); expect(jobs).toHaveBeenCalledExactlyOnceWith(ids);
+    expect(peak).toBe(1); expect(jobs).toHaveBeenCalledExactlyOnceWith(ids, []);
   });
   it('isolates malformed persisted project data before reading jobs for authorized peers', async () => {
     const p = await accepted(), broken = { ...p, id: crypto.randomUUID() };
     await store.insert('projects', broken).run();
     await env.DB.prepare('UPDATE projects SET data=? WHERE id=?').bind(JSON.stringify({ ...broken, draft: undefined }), broken.id).run();
-    const jobs = vi.spyOn(DomainStore.prototype, 'statusLatestJobs');
+    const jobs = vi.spyOn(DomainStore.prototype, 'statusPublications');
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const response = await post('/projects/status-batch', { projectIds: [broken.id, p.id] });
     expect(response.status).toBe(200);
     const body: any = await response.json();
     expect(body.items.map((item: any) => item.status)).toEqual([500, 200]);
     expect(body.items[0].error.code).toBe('internal_error');
-    expect(jobs).toHaveBeenCalledExactlyOnceWith([p.id]);
+    expect(jobs).toHaveBeenCalledExactlyOnceWith([p.id], []);
   });
   it('returns a fixed trusted runtime independent of customer content or page scripts', async () => {
     const p = await accepted();

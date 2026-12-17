@@ -16,7 +16,10 @@ export function testDb(): D1Database {
         return { results: db.prepare(sql).all(...(args as never[])), success: true, meta: {} };
       },
       async run() {
-        const r = db.prepare(sql).run(...(args as never[]));
+        const statement = db.prepare(sql);
+        // D1.batch returns a D1Result with rows for SELECTs in the same transaction.
+        if (statement.columns().length) return { success: true, results: statement.all(...(args as never[])), meta: {} };
+        const r = statement.run(...(args as never[]));
         return { success: true, results: [], meta: { changes: Number(r.changes) } };
       },
       async raw() {

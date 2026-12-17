@@ -30,7 +30,7 @@ export async function readProjectServiceStatus(env: AppEnv, identity: Principal,
 export async function readProjectServiceStatusBatch(env: AppEnv, identity: Pick<Principal, 'userId' | 'workspaceId'>, projectIds: readonly string[], store = new DomainStore(env.DB)): Promise<Response> {
   try {
     const started = performance.now();
-    const principal = await currentMaterialsPrincipal(env, identity), itemsStarted = performance.now();
+    const principal = await currentMaterialsPrincipal(env, identity, 'batch'), itemsStarted = performance.now();
     const items: ProjectServiceStatusBatchItem[] = new Array(projectIds.length);
     const failed = async (index: number, error: unknown) => {
       const response = domainErrorResponse(error);
@@ -43,17 +43,8 @@ export async function readProjectServiceStatusBatch(env: AppEnv, identity: Pick<
       try { authorized.set(id, requireMaterialsProject(statusValue(projects.get(id)), principal)); }
       catch (error) { await failed(index, error); }
     }
-    const jobs = await store.statusLatestJobs([...authorized.keys()]), jobsAt = performance.now();
-    const releaseIds = new Set<string>();
-    for (let index = 0; index < projectIds.length; index++) {
-      const id = projectIds[index], project = authorized.get(id); if (!project) continue;
-      try {
-        const job = statusValue(jobs.get(id));
-        if (job?.input.releaseId) releaseIds.add(String(job.input.releaseId));
-        if (project.publishedReleaseId) releaseIds.add(project.publishedReleaseId);
-      } catch (error) { authorized.delete(id); await failed(index, error); }
-    }
-    const releases = await store.statusReleases([...releaseIds]), releasesAt = performance.now();
+    const activeIds = [...authorized.values()].flatMap(project => project.publishedReleaseId ? [project.publishedReleaseId] : []);
+    const { jobs, releases } = await store.statusPublications([...authorized.keys()], activeIds), publicationsAt = performance.now();
     for (let index = 0; index < projectIds.length; index++) {
       const id = projectIds[index], project = authorized.get(id); if (!project) continue;
       try {
@@ -66,7 +57,7 @@ export async function readProjectServiceStatusBatch(env: AppEnv, identity: Pick<
     const serializeStarted = performance.now();
     const body: ProjectServiceStatusBatch = { schemaVersion: 'wr-project-status-batch-v1', items };
     const result = Response.json(body, { headers: { 'Cache-Control': 'no-store' } }), finished = performance.now();
-    result.headers.set('Server-Timing', `wr-status-principal;dur=${(itemsStarted - started).toFixed(1)}, wr-status-items;dur=${(serializeStarted - itemsStarted).toFixed(1)}, wr-status-project;dur=${(projectsAt - itemsStarted).toFixed(1)}, wr-status-jobs;dur=${(jobsAt - projectsAt).toFixed(1)}, wr-status-releases;dur=${(releasesAt - jobsAt).toFixed(1)}, wr-status-serialize;dur=${(finished - serializeStarted).toFixed(1)}, wr-status-total;dur=${(finished - started).toFixed(1)}`);
+    result.headers.set('Server-Timing', `wr-status-principal;dur=${(itemsStarted - started).toFixed(1)}, wr-status-items;dur=${(serializeStarted - itemsStarted).toFixed(1)}, wr-status-project;dur=${(projectsAt - itemsStarted).toFixed(1)}, wr-status-publications;dur=${(publicationsAt - projectsAt).toFixed(1)}, wr-status-serialize;dur=${(finished - serializeStarted).toFixed(1)}, wr-status-total;dur=${(finished - started).toFixed(1)}`);
     return result;
   } catch (error) { return domainErrorResponse(error); }
 }

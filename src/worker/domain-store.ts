@@ -4,6 +4,10 @@ import { DomainError } from './domain';
 type Table = 'projects' | 'assets' | 'jobs' | 'releases' | 'inquiries';
 type Entity = Project | Asset | Job | Release | Inquiry;
 export type StatusReadResult<T> = { value: T } | { error: unknown };
+function statusRow<T>(data: string): StatusReadResult<T> {
+  try { return { value: JSON.parse(data) as T }; }
+  catch (error) { return { error }; }
+}
 export class DomainStore {
   constructor(readonly db: D1Database) {}
   /** Fixed status-read stages; malformed rows fail only their requested item. */
@@ -12,10 +16,7 @@ export class DomainStore {
     if (!ids.length) return result;
     try {
       const rows = await this.db.prepare(sql).bind(...values).all<{ id: string; data: string }>();
-      for (const row of rows.results) {
-        try { result.set(row.id, { value: JSON.parse(row.data) as T }); }
-        catch (error) { result.set(row.id, { error }); }
-      }
+      for (const row of rows.results) result.set(row.id, statusRow<T>(row.data));
     } catch (error) { for (const id of ids) result.set(id, { error }); }
     return result;
   }
@@ -28,12 +29,29 @@ export class DomainStore {
       ELSE json_replace(data, '$.draft.materials.imageBindings', json('[]'), '$.draft.materials.textBindings', json('[]'))
       END AS data FROM projects WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
   }
-  statusLatestJobs(projectIds: readonly string[]): Promise<Map<string, StatusReadResult<Job>>> {
+  async statusPublications(projectIds: readonly string[], activeIds: readonly string[]) {
+    const jobs = new Map<string, StatusReadResult<Job>>(), releases = new Map<string, StatusReadResult<Release>>();
+    if (!projectIds.length) return { jobs, releases };
+    // The two release sources can differ after a failed or in-progress re-publication.
+    // Keep malformed JSON local to its item, and fetch each release at most once.
     const latest = "(SELECT rowid FROM jobs WHERE project_id=? AND kind='publish' ORDER BY created_at DESC,rowid DESC LIMIT 1)";
-    return this.statusRows(projectIds, `SELECT project_id AS id,data FROM jobs WHERE rowid IN (${projectIds.map(() => latest).join(',')})`, projectIds);
-  }
-  statusReleases(ids: readonly string[]): Promise<Map<string, StatusReadResult<Release>>> {
-    return this.statusRows(ids, `SELECT id,data FROM releases WHERE id IN (${ids.map(() => '?').join(',')})`, ids);
+    const sql = `WITH latest AS (
+      SELECT project_id AS id,data FROM jobs WHERE rowid IN (${projectIds.map(() => latest).join(',')})
+    )
+    SELECT 'job' AS kind,id,data FROM latest
+    UNION ALL
+    SELECT 'release',id,data FROM releases WHERE id IN (
+      SELECT CASE WHEN json_valid(data) THEN json_extract(data,'$.input.releaseId') END FROM latest
+      UNION ALL SELECT value FROM json_each(?)
+    )`;
+    try {
+      const rows = await this.db.prepare(sql).bind(...projectIds, JSON.stringify(activeIds)).all<{ kind: 'job' | 'release'; id: string; data: string }>();
+      for (const row of rows.results) {
+        if (row.kind === 'job') jobs.set(row.id, statusRow<Job>(row.data));
+        else releases.set(row.id, statusRow<Release>(row.data));
+      }
+    } catch (error) { for (const id of projectIds) jobs.set(id, { error }); }
+    return { jobs, releases };
   }
   private serialize(value: Entity): string {
     const body = JSON.stringify(value);
