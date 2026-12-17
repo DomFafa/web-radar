@@ -85,7 +85,7 @@ describe('durable confirmed materials receiver',()=>{
     expect(websiteCalls).toEqual([]);
   }
   async function submitPairs(count:number,prepared=count){
-    fixture=await materialsFixture(4);
+    fixture=await materialsFixture(Math.max(4,Math.ceil(count/11)));
     const {products,media}=fixture.materials;
     for(let i=media.length;i<count;i++){
       const id=`m${i}`,product=products[i%products.length];
@@ -135,15 +135,52 @@ describe('durable confirmed materials receiver',()=>{
     verify.mockImplementationOnce(()=>slow.promise);
     const tick=service.tick();
     try{
-      await vi.waitFor(async()=>expect(await progress()).toMatchObject({state:'receiving',receivedMedia:8}));
+      await vi.waitFor(async()=>expect(await progress()).toMatchObject({state:'receiving',receivedMedia:20}));
       expect(verify).toHaveBeenCalledTimes(2);
       expect(websiteCalls).toEqual(['reserve']);
     }finally{slow.resolve(new Response(null,{status:204}));await tick;}
     expect(await progress()).toMatchObject({state:'accepted',receivedMedia:41});
     const groups=verify.mock.calls.map(([body])=>(body as {mediaIds:string[]}).mediaIds);
-    expect(groups.every(group=>group.length<=8)).toBe(true);
+    expect(groups.map(group=>group.length)).toEqual([21,prepared-21]);
     expect(groups.flat()).toEqual(fixture.materials.media.slice(0,prepared).map(media=>media.id));
     expect(fetches).toBe(41-prepared);expect(websiteCalls).toEqual(['reserve','commit']);
+  });
+  it('limits a native-checksum tick to two subsets of 24 and resumes the remainder',async()=>{
+    await submitPairs(49);
+    await service.tick();
+    expect(await progress()).toMatchObject({state:'receiving',receivedMedia:48});
+    expect(verify.mock.calls.map(([body])=>(body as {mediaIds:string[]}).mediaIds.length)).toEqual([24,24]);
+    service=createService();await service.tick();
+    expect(await progress()).toMatchObject({state:'accepted',receivedMedia:49});
+    expect(verify).toHaveBeenLastCalledWith(expect.objectContaining({mediaIds:['m48']}));
+    expect(fetches).toBe(0);expect(websiteCalls).toEqual(['reserve','commit']);
+  });
+  it('verifies the same frozen pairs in smaller subsets when an older sender rejects larger groups',async()=>{
+    await submitPairs(41);
+    const ids:string[]=[];
+    verify.mockImplementation(async raw=>{
+      const body=raw as {mediaIds:string[]};
+      expect(body).toMatchObject({prepared:true,...fixture.source,submissionId:fixture.submissionId,contentSha256:fixture.confirmation.contentSha256});
+      if(body.mediaIds.length>8)return new Response(null,{status:400});
+      ids.push(...body.mediaIds);
+      return new Response(null,{status:204});
+    });
+    try{
+      await service.tick();
+      expect(await progress()).toMatchObject({state:'accepted',receivedMedia:41});
+      expect(verify).toHaveBeenCalledTimes(8);
+      expect(ids.sort()).toEqual(fixture.materials.media.map(m=>m.id).sort());
+      expect(fetches).toBe(0);expect(websiteCalls).toEqual(['reserve','commit']);
+    }finally{verify.mockImplementation(async()=>new Response(null,{status:204}));}
+  });
+  it('never retries a denied large subset as smaller groups or authenticated transfers',async()=>{
+    await submitPairs(41);
+    verify.mockResolvedValueOnce(new Response(null,{status:403}));
+    await service.tick();
+    expect(verify).toHaveBeenCalledTimes(2);
+    expect(await progress()).toMatchObject({state:'failed',retryable:false});
+    expect(fetches).toBe(0);expect(websiteCalls).toEqual(['reserve','release']);
+    expect(objects.size).toBe(0);expect(await store.list('projects')).toHaveLength(0);
   });
   it.each([204,409])('receives a missing pair during live verification and settles both before handling %i',async status=>{
     await submitPairs(9,8);
@@ -183,13 +220,17 @@ describe('durable confirmed materials receiver',()=>{
     await submitPairs(17);
     let now=Date.now();
     vi.spyOn(Date,'now').mockImplementation(()=>now);
-    verify.mockImplementationOnce(async()=>{now+=60_000;return new Response(null,{status:204});});
+    // The sender rejects our first nine IDs. The second group of eight and
+    // the first legacy subset finish, but no new subset may start past expiry.
+    verify.mockResolvedValueOnce(new Response(null,{status:400}))
+      .mockResolvedValueOnce(new Response(null,{status:204}))
+      .mockImplementationOnce(async()=>{now+=60_000;return new Response(null,{status:204});});
     await service.tick();
     expect(await progress()).toMatchObject({state:'receiving',receivedMedia:16});
-    expect(verify).toHaveBeenCalledTimes(2);
+    expect(verify).toHaveBeenCalledTimes(3);
     service=createService();await service.tick();
     expect((await progress()).state).toBe('accepted');
-    expect(verify).toHaveBeenLastCalledWith(expect.objectContaining({mediaIds:['m16']}));
+    expect(verify).toHaveBeenLastCalledWith(expect.objectContaining({mediaIds:['m8']}));
     expect(websiteCalls).toEqual(['reserve','commit']);
   });
   it.each([204,409])('settles a concurrent verification (%i) before handling a rate limit',async status=>{
@@ -212,7 +253,7 @@ describe('durable confirmed materials receiver',()=>{
     service=createService();await service.submit(fixture.principal,fixture);await service.tick();
     expect((await progress()).state).toBe('accepted');
     const retried=verify.mock.calls.slice(2).flatMap(([body])=>(body as {mediaIds:string[]}).mediaIds);
-    expect(retried).toEqual([...fixture.materials.media.slice(0,8),fixture.materials.media[16]].map(media=>media.id));
+    expect(retried).toEqual(fixture.materials.media.slice(0,9).map(media=>media.id));
     expect(websiteCalls).toEqual(['reserve','commit']);
   });
   it('keeps the transfer budget when a previous sender rejects prepared verification',async()=>{

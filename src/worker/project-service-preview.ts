@@ -31,13 +31,14 @@ export function projectServiceOrigin(env: AppEnv): string {
 
 // Only hint concrete GETs from this saved language and version. These hints
 // are never used for authorization or in place of parsing the requested page.
-function mediaHints(archive: WebsiteResult, lang: Language) {
+function mediaHints(archive: WebsiteResult, lang: Language, homeOnly = false) {
   const { project } = archive;
   const available = new Set(archive.assets.filter(file => file.projectId === project.id && file.contentType.startsWith('image/')
     && file.size <= 4 * 1024 * 1024 && file.key === websiteResultAssetKey(project.id, project.version, file.id)).map(file => file.id));
   const hints: NonNullable<ProjectServicePreview['mediaHints']> = [];
   let remaining = 128, pages = 24;
   for (const page of plannedPages(project.draft)) {
+    if (homeOnly && page !== 'home') continue;
     const products = page === 'detail' ? project.draft.products.map(p => p.id) : [undefined];
     for (const productId of products) {
       if (!remaining || !pages) return hints;
@@ -56,6 +57,12 @@ function mediaHints(archive: WebsiteResult, lang: Language) {
     }
   }
   return hints;
+}
+
+// First-page requests have no preceding document to supply the usual hints.
+export function homeMediaIds(archive: WebsiteResult) {
+  const ids = mediaHints(archive, archive.project.draft.languages[0], true)[0]?.ids;
+  return ids?.length && ids.length <= 10 && ids.every(id => /^prepared-[a-f0-9]{64}$/.test(id)) ? ids : undefined;
 }
 
 export async function projectServicePreview(project: Project, query: URLSearchParams, origin: string,

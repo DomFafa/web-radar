@@ -98,7 +98,7 @@ export function registerProjectIntegration(app: Hono<HonoEnv>) {
       const authStarted = performance.now();
       const versionedPreview = (action === 'preview' || action === 'preview-media' || assetId) && 'expectedVersion' in options && typeof options.expectedVersion === 'number'
         ? options.expectedVersion : undefined;
-      const principal = await currentMaterialsPrincipal(c.env, identity, versionedPreview ? 'batch' : undefined);
+      const principal = await currentMaterialsPrincipal(c.env, identity, versionedPreview || action === 'status' ? 'batch' : undefined);
       const coordinatorStarted = performance.now();
       const url = new URL(`https://coordinator.internal/internal/product-radar-projects/${projectId}/${assetId ? 'assets/' + assetId : action}`);
       const headers = new Headers({ 'X-WR-Principal': encodeURIComponent(JSON.stringify(principal)), 'Content-Type': 'application/json' });

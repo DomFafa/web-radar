@@ -8,13 +8,14 @@ import { domainErrorResponse } from './domain-error-response';
 import { DomainStore, type StatusReadResult } from './domain-store';
 import type { AppEnv } from './env';
 import { currentMaterialsPrincipal } from './materials-auth';
+import { homeMediaIds } from './project-service-preview';
 import { loadWebsiteResult } from './website-results';
 
 /** The second live identity check and existing status reads share one owner. */
 export async function readProjectServiceStatus(env: AppEnv, identity: Principal, projectId: string, action: 'status' | 'publication-status', query: URLSearchParams, store = new DomainStore(env.DB)): Promise<Response> {
   try {
     const timings: string[] = [], statusStarted = performance.now();
-    const principal = await currentMaterialsPrincipal(env, identity);
+    const principal = await currentMaterialsPrincipal(env, identity, action === 'status' ? 'batch' : undefined);
     timings.push(`wr-status-principal;dur=${(performance.now() - statusStarted).toFixed(1)}`);
     const status = await authorizedProjectStatus(env, store, principal, projectId, action, query, timings);
     const serializeStarted = performance.now();
@@ -70,7 +71,26 @@ async function authorizedProjectStatus(env: AppEnv, store: DomainStore, principa
   timings?.push(`wr-status-project;dur=${(performance.now() - projectStarted).toFixed(1)}`);
   project = requireMaterialsProject(project, principal, Boolean(archived));
   if (query.has('expectedVersion')) expectedVersion(project, Number(query.get('expectedVersion')));
-  return projectServiceStatus(store, project, query.get('jobId') || undefined, Boolean(archived), timings);
+  const status = await projectServiceStatus(store, project, query.get('jobId') || undefined, Boolean(archived), timings);
+  if (action !== 'status' || status.publication.status !== 'idle' || project.publishedReleaseId || project.version !== 1 ||
+      !project.draft.products.some(product => product.imageAssetId?.startsWith('prepared-'))) return status;
+
+  // Never fetch optional media for publication progress. A slow or unavailable
+  // archive must not prevent opening a live project through the usual preview.
+  const hint = async () => {
+    const saved = archived ?? await loadWebsiteResult(env, project.id, project.version);
+    if (!saved || saved.project.id !== project.id || saved.project.version !== project.version ||
+        saved.project.workspaceId !== project.workspaceId || !canManage(saved.project, principal) ||
+        saved.project.draft.languages[0] !== project.draft.languages[0] ||
+        saved.project.draft.primaryProductId !== project.draft.primaryProductId) return;
+    return homeMediaIds(saved);
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const limit = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 450); });
+    const ids = await Promise.race([hint().catch(() => undefined), limit]);
+    return ids ? { ...status, homeMediaIds: ids } : status;
+  } finally { clearTimeout(timer); }
 }
 
 export async function projectServiceStatus(store: Pick<DomainStore, 'one' | 'list'>, project: Project, jobId?: string, archived = false, timings?: string[]): Promise<ProjectServiceStatus> {

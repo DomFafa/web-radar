@@ -146,6 +146,39 @@ describe('Product Radar private project service', () => {
     const asset = await call(project.id, 'assets/' + id); expect(asset.status).toBe(200); expect(asset.headers.get('Cache-Control')).toBe('no-store'); expect(new Uint8Array(await asset.arrayBuffer())).toEqual(materialsPng);
     expect(await store.list('jobs')).toHaveLength(0); expect(await store.list('releases')).toHaveLength(0); expect(providers.publish).not.toHaveBeenCalled(); expect(providers.resolveHostingTarget).not.toHaveBeenCalled();
   });
+  it('hints only the current authorized archived homepage and tolerates unavailable optional reads', async () => {
+    const p = await accepted(), key = websiteResultKey(p.id, p.version);
+    const ids = ['a','b','c'].map(letter => 'prepared-' + letter.repeat(64));
+    p.draft.products[0].imageAssetId = ids[0];
+    await store.update('projects', p).run();
+    const [file] = await store.list<Asset>('assets', 'project_id=?', [p.id]);
+    const assets = ids.map(id => ({ ...file, id, key: `website-results/${p.id}/${p.version}/assets/${id}` }));
+    const path = (id: string) => `/api/web-radar/projects/${p.id}/assets/${id}?expectedVersion=${p.version}`;
+    const pages = { 'en/index.html': [ids[0],ids[1],ids[1]].map(path).join(' '), 'en/contact/index.html': path(ids[2]) };
+    const set = (project = p) => objects.set(key, { bytes: new TextEncoder().encode(JSON.stringify({ project, assets, pages })), options: {} });
+    const status = async () => {
+      const response = await call(p.id, 'status');
+      expect(response.status).toBe(200);
+      return await response.json() as { homeMediaIds?: string[] };
+    };
+    set();
+    const batch = vi.spyOn(env.DB, 'batch');
+    expect((await status()).homeMediaIds).toEqual(ids.slice(0,2));
+    expect(batch).toHaveBeenCalledTimes(2);
+    set({ ...p, version: p.version + 1 }); expect((await status()).homeMediaIds).toBeUndefined();
+    set({ ...p, id: crypto.randomUUID() }); expect((await status()).homeMediaIds).toBeUndefined();
+    set({ ...p, workspaceId: 'different' }); expect((await status()).homeMediaIds).toBeUndefined();
+    set();
+    const get = vi.spyOn(env.MEDIA, 'get');
+    get.mockRejectedValueOnce(new Error('optional archive unavailable'));
+    expect((await status()).homeMediaIds).toBeUndefined();
+    get.mockImplementationOnce(() => new Promise<never>(() => {}));
+    expect((await status()).homeMediaIds).toBeUndefined();
+    get.mockClear();
+    revoked = true;
+    expect((await call(p.id, 'status')).status).toBe(403);
+    expect(get).not.toHaveBeenCalled();
+  });
   it('reads an archived contact page and original images with one live permission check per request', async () => {
     const p = await accepted(), expectedVersion = p.version;
     const assets = await store.list<Asset>('assets', 'project_id=?', [p.id]);

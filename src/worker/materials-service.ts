@@ -26,7 +26,7 @@ interface Operation {
 }
 interface Hooks {lock<T>(fn:()=>Promise<T>):Promise<T>;schedule(time:number):Promise<void>}
 const receiveConcurrency=4,receiveTickLimit=32,receiveTickMs=10_000,receiveBatchBytes=20*1024*1024;
-const verifyGroupSize=8,preparedTickLimit=48;
+const legacyGroupSize=8,preparedGroupSize=24,preparedTickLimit=2*preparedGroupSize;
 function checkReceiveResults(results:PromiseSettledResult<void>[]){
   // Settle all siblings before cleanup. A permanent error must not become
   // retryable just because another request failed first.
@@ -204,11 +204,11 @@ export class MaterialsService {
             submissionId:input.submissionId,contentSha256:input.confirmation.contentSha256,mediaIds,...(operation.prepared?{prepared:true}:{}),
           });
           await response.body?.cancel();
-          return response.status===204;
+          return response.status;
         }catch(error){
-          // A previous sender rejects the optional subset with 400. Use its
-          // individually authenticated route, never an unverified upload.
-          if(error instanceof ApiError&&(error.status===400||error.status===404||error.status>=500))return false;
+          // Unsupported subsets and transient failures may require an
+          // authenticated transfer. Never downgrade a denial or conflict.
+          if(error instanceof ApiError&&(error.status===400||error.status===404||error.status>=500))return error.status;
           throw error;
         }
       };
@@ -219,11 +219,11 @@ export class MaterialsService {
       const indexedPairs=operation.prepared&&originals&&copies&&
         [...originals.values(),...copies.values()].every(file=>file.checksums?.sha256);
       const tickLimit=indexedPairs?preparedTickLimit:receiveTickLimit;
-      const batchLimit=operation.prepared?(indexedPairs?2:1)*verifyGroupSize:receiveConcurrency;
+      const batchLimit=indexedPairs?preparedTickLimit:operation.prepared?legacyGroupSize:receiveConcurrency;
       let offset=0,transferBudget=receiveTickLimit;
       while(offset<pending.length&&offset<tickLimit&&transferBudget>0&&(offset===0||Date.now()<deadline)){
         const batch:typeof pending=[];let bytes=0;
-        const limit=Math.min(batchLimit,transferBudget,tickLimit-offset);
+        const limit=Math.min(batchLimit,tickLimit-offset);
         // Limit both buffered image bytes and work per tick; large images receive alone.
         while(offset<pending.length&&batch.length<limit){
           const next=pending[offset];if(batch.length&&bytes+next.media.bytes>receiveBatchBytes)break;
@@ -235,7 +235,7 @@ export class MaterialsService {
         let nextWriter=0;
         const ready:typeof batch=[];
         const mediaIds=batch.filter(({media})=>gallery?.has(media.id)).map(({media})=>media.id);
-        let verification:Promise<boolean>|undefined;
+        let verification:Promise<number>|undefined;
         const checkpoint=()=>this.hooks.lock(async()=>{
           if(!ready.length)return;
           for(const item of ready.splice(0)){
@@ -249,7 +249,7 @@ export class MaterialsService {
           const saved=operation.prepared?undefined:originals?originals.get(asset.key):await this.env.MEDIA.head(asset.key);
           if(!saved||saved.customMetadata?.sha256!==media.sha256||saved.size!==media.bytes){
             let bytes=gallery?.has(media.id)?await readStagedMedia(this.env,input,media):undefined;
-            if(bytes&&!await (verification??=verifySources(mediaIds)))bytes=undefined;
+            if(bytes&&await (verification??=verifySources(mediaIds))!==204)bytes=undefined;
             const deliverySource=bytes?'staged':'callback';
             if(!bytes){
               const response=await prRequest(this.env,'/api/web-radar/service/material-assets',{userId:principal.userId,workspaceId:principal.workspaceId,materialsId:input.source.materialsId,revision:input.source.revision,assetId:media.sourceAssetId,expectedVersion:media.sourceVersion,expectedSha256:media.sha256});
@@ -285,10 +285,18 @@ export class MaterialsService {
           }
           // At most two disjoint requests. Persist each successful subset as
           // soon as it returns, even if the other is slow or needs a retry.
-          const verifyGroup=async(group:typeof batch)=>{
+          const verifyGroup=async(group:typeof batch):Promise<void>=>{
             const matches=group.filter(item=>prepared.has(item.media.id));
             if(!matches.length)return;
-            if(!await verifySources(matches.map(item=>item.media.id))){
+            const status=await verifySources(matches.map(item=>item.media.id));
+            if(status===400&&matches.length>legacyGroupSize){
+              // A previous sender accepts at most eight IDs. Retry in this
+              // same lane and checkpoint every verified subset independently.
+              for(let i=0;i<matches.length&&Date.now()<deadline;i+=legacyGroupSize)
+                await verifyGroup(matches.slice(i,i+legacyGroupSize));
+              return;
+            }
+            if(status!==204){
               for(const item of matches)prepared.delete(item.media.id);
               return;
             }
@@ -302,14 +310,16 @@ export class MaterialsService {
           // with the two attestations within the same request and byte limits.
           // Keep larger fallback waves intact to avoid adding a transfer round.
           const missing=batch.length-prepared.size;
-          const early=indexedPairs&&prepared.size&&missing>0&&missing<=receiveConcurrency-2&&Date.now()<deadline
+          const early=indexedPairs&&prepared.size&&missing>0&&missing<=Math.min(transferBudget,receiveConcurrency-2)&&Date.now()<deadline
             ?batch.filter(item=>!prepared.has(item.media.id)):[];
+          const splitAt=Math.max(legacyGroupSize,Math.ceil(batch.length/2));
           checkReceiveResults(await Promise.allSettled([
-            verifyGroup(batch.slice(0,verifyGroupSize)),verifyGroup(batch.slice(verifyGroupSize)),...early.map(receive),
+            verifyGroup(batch.slice(0,splitAt)),verifyGroup(batch.slice(splitAt)),...early.map(receive),
           ]));
           transferBudget-=early.length;
-          // A rejected optional attestation still needs the original callback.
-          transfers=batch.filter(item=>!prepared.has(item.media.id)&&!early.includes(item));
+          // A larger proof batch can exceed the transfer cap. Leave excess
+          // callbacks uncheckpointed so the next tick receives them.
+          transfers=batch.filter(item=>!prepared.has(item.media.id)&&!early.includes(item)).slice(0,transferBudget);
         }
         transferBudget-=transfers.length;
         for(let start=0;start<transfers.length;start+=receiveConcurrency){

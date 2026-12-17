@@ -27,6 +27,7 @@ export interface ProjectServiceStatus {
   pages: DesignPage[];
   products: { id: string; name: string }[];
   primaryProductId: string;
+  homeMediaIds?: string[];
   publication: ProjectPublication;
   /** Currently active publication, which can differ from the requested job. */
   publishedUrl?: string;
