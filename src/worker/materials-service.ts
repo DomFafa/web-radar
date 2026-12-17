@@ -162,14 +162,20 @@ export class MaterialsService {
     const {scope,operation}=selected;
     const deadline=Date.now()+receiveTickMs;
     try{
-      const principal=await currentMaterialsPrincipal(this.env,operation.principal,'batch');
-      if(!writeBusiness(principal))throw new ApiError(403,'read_only_role','当前角色不能接收或修改项目资料。');
       // A previous binary may already have checkpointed ordinary assets.
       if(operation.prepared&&Object.keys(operation.assets).length)delete operation.prepared;
       // Prepared IDs belong only to reserved creations. Their two private prefixes
       // are known before reading the snapshot. Wait for live access and the claim
       // first, and never use a listing as proof of the current source revision.
-      const preparedClaim=operation.prepared?await this.pendingCreation(scope,operation):undefined;
+      const [access,reservation]=await Promise.allSettled([
+        currentMaterialsPrincipal(this.env,operation.principal,'batch'),
+        operation.prepared?this.pendingCreation(scope,operation):undefined,
+      ]);
+      if(access.status==='rejected')throw access.reason;
+      const principal=access.value;
+      if(!writeBusiness(principal))throw new ApiError(403,'read_only_role','当前角色不能接收或修改项目资料。');
+      if(reservation.status==='rejected')throw reservation.reason;
+      const preparedClaim=reservation.value;
       const listPairs=preparedClaim?.productCount&&operation.receipt.totalMedia-operation.receipt.receivedMedia>receiveConcurrency;
       const [snapshot,pairs,copies]=await Promise.all([
         this.env.MEDIA.get(operation.snapshotKey).then(source=>source?.text()),
@@ -344,7 +350,11 @@ export class MaterialsService {
             claim.resultVersion=project.version;
           }
           await this.store.batch([target?this.store.update('projects',project):this.store.insert('projects',project),...Object.values(assets).map(a=>this.store.insert('assets',a)),this.update(scope,{...operation,assets,prepared:undefined}),...(claim?[this.websiteQuota.statement(claim,'commit')]:[])]);
-          if(claim)await this.websiteQuota.commit(claim);
+          if(claim){
+            // The successful batch already persisted this marker with the project.
+            claim.state='commit';
+            await this.websiteQuota.commit(claim);
+          }
         });
       }
     }catch(error){

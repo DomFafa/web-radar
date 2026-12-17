@@ -54,6 +54,18 @@ describe('Product Radar private project service', () => {
     expect(receipt).toMatchObject({ state: 'accepted', autoPublish: false, nextAction: 'open-web-radar' });
     return (await store.one<Project>('projects', receipt.projectId))!;
   };
+  it('wakes just the receiver on materials submission and polls, retaining full alarm recovery', async () => {
+    expect((await post('/materials-submissions', fixture)).status).toBe(202);
+    const prepare = vi.spyOn(env.DB, 'prepare');
+    const queriesJobs = () => prepare.mock.calls.some(([sql]) => /FROM jobs\b/i.test(sql));
+    await domain.tick('/internal/materials-submissions');
+    await domain.tick(`/internal/materials-submissions/${fixture.submissionId}/status`);
+    expect(queriesJobs()).toBe(false);
+    const response = await post(`/materials-submissions/${fixture.submissionId}/status`, { principal: fixture.principal });
+    expect(await response.json()).toMatchObject({ state: 'accepted', autoPublish: false });
+    await domain.tick();
+    expect(queriesJobs()).toBe(true);
+  });
   const largeProject = async () => {
     const p = await accepted(), input = await typedMaterialsFixture('senseng-candy', 18);
     const materials = input.materials;

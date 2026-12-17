@@ -30,8 +30,13 @@ export class WebsiteQuota {
     return row ? JSON.parse(row.result) : undefined;
   }
   async intent(principal: Principal, scope: string, id: string, fingerprint: string, pricing: {productCount?: number; deferred?: boolean} = {}, preparedProjectId?: string): Promise<WebsiteCreation> {
-    const existing = await this.store.idempotent<WebsiteCreation>(prefix + scope, id, fingerprint);
-    if (existing) return existing;
+    // A prepared submission has already checked its receipt. Use the journal's
+    // unique key for the common first insert. A retry (including a lost response)
+    // must still read the durable row and validate its fingerprint below.
+    if (!preparedProjectId) {
+      const existing = await this.store.idempotent<WebsiteCreation>(prefix + scope, id, fingerprint);
+      if (existing) return existing;
+    }
     const claim: WebsiteCreation = { sourceScope: scope, requestId: id, projectId: preparedProjectId ?? crypto.randomUUID(), userId: principal.userId, workspaceId: principal.workspaceId, ...pricing, state: 'new' };
     try { await this.store.remember(prefix + scope, id, fingerprint, claim).run(); }
     catch (error) {
@@ -108,7 +113,7 @@ export class WebsiteQuota {
     // The atomic commit marker proves creation even if the user has since deleted the website.
     if (claim.state !== 'commit' && !await this.store.one<Project>('projects', claim.projectId)) throw new ApiError(503, 'website_creation_pending', '网站创建尚未完成，请重试原请求。');
     await this.schedule(Date.now() + 1000);
-    await this.save(claim, 'commit');
+    if (claim.state !== 'commit') await this.save(claim, 'commit');
     if (!claim.reservationId) {
       const found = await this.api('status', claim);
       if (!found) throw new ApiError(503, 'website_quota_pending', '网站额度确认尚未完成，请重试原请求。');
@@ -136,7 +141,18 @@ export class WebsiteQuota {
     await this.save(claim, receipt.status);
   }
   async reconcile(lock: <T>(fn: () => Promise<T>) => Promise<T>): Promise<void> {
-    const rows = await this.env.DB.prepare("SELECT result FROM idempotency WHERE scope LIKE 'website-quota:%' AND json_extract(result,'$.state') IN ('pending','reserved','commit','release') ORDER BY CASE json_extract(result,'$.state') WHEN 'commit' THEN 0 WHEN 'release' THEN 1 ELSE 2 END, coalesce(json_extract(result,'$.checkedAt'),0) LIMIT 20").all<{ result: string }>();
+    // Don't queue a lock and several reads for each reservation still owned by
+    // the receiver. Orphans, completed projects and cleanup still need recovery.
+    const rows = await this.env.DB.prepare(`SELECT q.result FROM idempotency q
+      WHERE q.scope LIKE 'website-quota:%' AND json_extract(q.result,'$.state') IN ('pending','reserved','commit','release')
+      AND NOT EXISTS (
+        SELECT 1 FROM idempotency r WHERE json_extract(q.result,'$.state')='reserved'
+          AND r.scope=json_extract(q.result,'$.sourceScope') AND r.scope LIKE 'materials:%' AND r.request_id=q.request_id
+          AND json_extract(r.result,'$.receipt.state') IN ('receiving','failed') AND json_extract(r.result,'$.cleaned') IS NULL
+          AND NOT EXISTS (SELECT 1 FROM projects p WHERE p.id=json_extract(q.result,'$.projectId'))
+      )
+      ORDER BY CASE json_extract(q.result,'$.state') WHEN 'commit' THEN 0 WHEN 'release' THEN 1 ELSE 2 END,
+        coalesce(json_extract(q.result,'$.checkedAt'),0) LIMIT 20`).all<{ result: string }>();
     let retry = rows.results.length === 20;
     for (const row of rows.results) {
       await lock(async () => {

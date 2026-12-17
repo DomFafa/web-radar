@@ -2498,7 +2498,10 @@ export class DomainService {
   private async wake(): Promise<void> {
     await this.scheduler.schedule(Date.now() + (testMode(this.env) ? 25 : 1000));
   }
-  async tick(): Promise<void> {
+  async tick(triggerPath?: string): Promise<void> {
+    // A materials submission or poll only needs its receiver. The durable alarm
+    // still runs all lanes, including settlement and recovery after interruption.
+    if (triggerPath && /^\/internal\/materials-submissions(?:\/[^/]+\/status)?$/.test(triggerPath)) return this.materials.tick();
     // Independent upstream calls can overlap; claims and quota changes still share the short lock.
     const lanes = ['clone', 'publish', 'email', 'other', 'materials', 'website-quota', 'project-media-cleanup', 'asset-upload'] as const;
     await Promise.all(lanes.map(lane => {

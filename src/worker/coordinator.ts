@@ -16,7 +16,7 @@ export class Coordinator extends DurableObject<AppEnv> {
   }
   async fetch(request: Request): Promise<Response> {
     const response = await this.domain.fetch(request);
-    if (request.method !== 'GET' && request.method !== 'HEAD' && response.ok) this.ctx.waitUntil(this.domain.tick());
+    if (request.method !== 'GET' && request.method !== 'HEAD' && response.ok) this.ctx.waitUntil(this.domain.tick(new URL(request.url).pathname));
     return response;
   }
   async alarm(): Promise<void> {

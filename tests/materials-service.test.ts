@@ -97,6 +97,59 @@ describe('durable confirmed materials receiver',()=>{
     await stageGallery(prepared,true);
     await service.submit(fixture.principal,fixture);
   }
+  it('checks private quota while waiting for live access but reads no prepared objects before permission',async()=>{
+    await submitPairs(9);
+    const hold=deferred(),list=withListings(true),read=vi.spyOn(env.MEDIA,'get');
+    vi.mocked(fetch).mockImplementationOnce(()=>hold.promise);
+    const find=vi.spyOn(service.websiteQuota,'find');
+    const tick=service.tick();
+    try{
+      await vi.waitFor(()=>expect(find).toHaveBeenCalledTimes(1),{timeout:500});
+      expect(read).not.toHaveBeenCalled();expect(list).not.toHaveBeenCalled();
+      expect(verify).not.toHaveBeenCalled();
+    }finally{hold.resolve(Response.json({protocolVersion:1,principal:fixture.principal}));await tick;}
+    expect(find).toHaveBeenCalledTimes(2); // Fresh claim under the commit lock.
+    expect(await progress()).toMatchObject({state:'accepted',receivedMedia:9});
+  });
+  it('keeps a live reservation with its receiver without queuing extra work on the shared lock',async()=>{
+    await submitPairs(9);
+    const lock=vi.fn(async(fn:()=>Promise<unknown>)=>fn());
+    await service.websiteQuota.reconcile(fn=>lock(fn) as ReturnType<typeof fn>);
+    expect(lock).not.toHaveBeenCalled();
+    expect(websiteCalls).toEqual(['reserve']);
+    await service.tick();
+    expect(await progress()).toMatchObject({state:'accepted'});
+    expect(websiteCalls).toEqual(['reserve','commit']);
+  });
+  it('reconciles orphaned reservations after an interrupted prepared submission and reuses the intent on restart',async()=>{
+    withListings(true);await stageGallery(2,true);
+    vi.spyOn(env.MEDIA,'put').mockRejectedValueOnce(Error('snapshot write failed'));
+    await expect(service.submit(fixture.principal,fixture)).rejects.toThrow('snapshot write failed');
+    service=createService();
+    await service.websiteQuota.reconcile(fn=>fn());
+    expect(websiteCalls).toEqual(['reserve','release']);
+    await expect(service.submit(fixture.principal,{...fixture,target:{...fixture.target,name:'changed'}})).rejects.toMatchObject({status:409});
+    await service.submit(fixture.principal,fixture);await service.tick();
+    expect(await progress()).toMatchObject({state:'accepted'});
+    expect(websiteCalls).toEqual(['reserve','release','reserve','commit']);
+    expect(websiteClaims.size).toBe(1);
+  });
+  it('uses the durable atomic commit marker even if the charge response is unavailable',async()=>{
+    await submitPairs(9);
+    await env.DB.exec(`CREATE TRIGGER reject_duplicate_marker BEFORE UPDATE ON idempotency
+      WHEN OLD.scope LIKE 'website-quota:%' AND json_extract(OLD.result,'$.state')='commit'
+        AND json_extract(NEW.result,'$.state')='commit' BEGIN SELECT RAISE(ABORT,'duplicate marker'); END;`);
+    quotaCommitUnavailable=true;
+    const read=vi.spyOn(store,'one');
+    await service.tick();
+    expect(websiteCalls).toEqual(['reserve','commit']);
+    expect(read).not.toHaveBeenCalled();
+    quotaCommitUnavailable=false;service=createService();
+    expect(await progress()).toMatchObject({state:'accepted'});
+    expect(websiteCalls).toEqual(['reserve','commit','commit']);
+    expect(websiteClaims.size).toBe(1);
+    expect((await store.list('projects')).length).toBe(1);
+  });
   it('checks prepared indexes while reading the snapshot, then uses one role batch per live check',async()=>{
     await submitPairs(9);
     const hold=deferred(),list=withListings(true),read=env.MEDIA.get.bind(env.MEDIA);
