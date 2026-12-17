@@ -26,6 +26,13 @@ interface Operation {
 }
 interface Hooks {lock<T>(fn:()=>Promise<T>):Promise<T>;schedule(time:number):Promise<void>}
 const receiveConcurrency=4,receiveTickLimit=32,receiveTickMs=10_000,receiveBatchBytes=20*1024*1024;
+const verifyGroupSize=8,preparedTickLimit=48;
+function checkReceiveResults(results:PromiseSettledResult<void>[]){
+  // Settle all siblings before cleanup. A permanent error must not become
+  // retryable just because another request failed first.
+  const errors=results.filter((result):result is PromiseRejectedResult=>result.status==='rejected').map(result=>result.reason);
+  if(errors.length)throw errors.find(error=>error instanceof Error&&'status'in error&&'code'in error&&Number(error.status)<500&&Number(error.status)!==429)??errors[0];
+}
 const time=()=>new Date().toISOString();
 const scopeFor=async(p:Principal)=>'materials:'+await sha256(canonical([p.userId,p.workspaceId]));
 const materialAssetPrefix=(submissionId:string)=>`materials-${submissionId}-`;
@@ -201,14 +208,18 @@ export class MaterialsService {
           indexMaterialAssets(this.env,`projects/${operation.projectId}/assets/${operation.prepared?'':materialAssetPrefix(input.submissionId)}`),
           operation.prepared?indexMaterialAssets(this.env,websiteResultAssetKey(operation.projectId,1,'')):undefined,
         ]):[];
-      let offset=0;
-      while(offset<pending.length&&offset<receiveTickLimit&&(offset===0||Date.now()<deadline)){
+      // A complete listing with native checksums needs no per-file reads.
+      // Missing pairs still consume the original authenticated transfer budget.
+      const indexedPairs=operation.prepared&&originals&&copies&&
+        [...originals.values(),...copies.values()].every(file=>file.checksums?.sha256);
+      const tickLimit=indexedPairs?preparedTickLimit:receiveTickLimit;
+      const batchLimit=operation.prepared?(indexedPairs?2:1)*verifyGroupSize:receiveConcurrency;
+      let offset=0,transferBudget=receiveTickLimit;
+      while(offset<pending.length&&offset<tickLimit&&transferBudget>0&&(offset===0||Date.now()<deadline)){
         const batch:typeof pending=[];let bytes=0;
-        // One source verification may cover eight prepared images. Reads,
-        // callback transfers and writes still share the original four slots.
-        const limit=operation.prepared?8:receiveConcurrency;
+        const limit=Math.min(batchLimit,transferBudget,tickLimit-offset);
         // Limit both buffered image bytes and work per tick; large images receive alone.
-        while(offset<pending.length&&offset<receiveTickLimit&&batch.length<limit){
+        while(offset<pending.length&&batch.length<limit){
           const next=pending[offset];if(batch.length&&bytes+next.media.bytes>receiveBatchBytes)break;
           batch.push(next);bytes+=next.media.bytes;offset++;
         }
@@ -219,6 +230,15 @@ export class MaterialsService {
         const ready:typeof batch=[];
         const mediaIds=batch.filter(({media})=>gallery?.has(media.id)).map(({media})=>media.id);
         let verification:Promise<boolean>|undefined;
+        const checkpoint=()=>this.hooks.lock(async()=>{
+          if(!ready.length)return;
+          for(const item of ready.splice(0)){
+            if(operation.prepared)operation.prepared.push(item.media.id);
+            else operation.assets[item.media.id]=item.asset;
+          }
+          operation.receipt.receivedMedia=operation.prepared?.length??Object.keys(operation.assets).length;
+          await this.update(scope,operation).run();
+        });
         // Pre-confirmation writes are not receive checkpoints. Require both
         // files and a fresh attestation against the exact frozen revision.
         const prepared=new Set<string>();
@@ -231,22 +251,23 @@ export class MaterialsService {
                 prepared.add(media.id);
             }));
           }
-          if(prepared.size&&!await verifySources([...prepared]))prepared.clear();
+          // At most two disjoint requests. Persist each successful subset as
+          // soon as it returns, even if the other is slow or needs a retry.
+          const verifyGroup=async(group:typeof batch)=>{
+            const matches=group.filter(item=>prepared.has(item.media.id));
+            if(!matches.length)return;
+            if(!await verifySources(matches.map(item=>item.media.id))){
+              for(const item of matches)prepared.delete(item.media.id);
+              return;
+            }
+            for(const item of matches){
+              staged!.add(websiteResultAssetKey(operation.projectId,1,item.asset.id));
+              ready.push(item);
+            }
+            await checkpoint();
+          };
+          checkReceiveResults(await Promise.allSettled([verifyGroup(batch.slice(0,verifyGroupSize)),verifyGroup(batch.slice(verifyGroupSize))]));
         }
-        const checkpoint=()=>this.hooks.lock(async()=>{
-          if(!ready.length)return;
-          for(const item of ready.splice(0)){
-            if(operation.prepared)operation.prepared.push(item.media.id);
-            else operation.assets[item.media.id]=item.asset;
-          }
-          operation.receipt.receivedMedia=operation.prepared?.length??Object.keys(operation.assets).length;
-          await this.update(scope,operation).run();
-        });
-        for(const item of batch)if(prepared.has(item.media.id)){
-          staged!.add(websiteResultAssetKey(operation.projectId,1,item.asset.id));
-          ready.push(item);
-        }
-        if(ready.length)await checkpoint();
         const receive=async({media,asset}:typeof batch[number])=>{
           const saved=operation.prepared?undefined:originals?originals.get(asset.key):await this.env.MEDIA.head(asset.key);
           if(!saved||saved.customMetadata?.sha256!==media.sha256||saved.size!==media.bytes){
@@ -272,16 +293,12 @@ export class MaterialsService {
           ready.push({media,asset});
           await checkpoint();
         };
-        const results:PromiseSettledResult<void>[]=[];
-        for(let start=0;start<batch.length;start+=receiveConcurrency){
-          const group=batch.slice(start,start+receiveConcurrency).filter(item=>!prepared.has(item.media.id));
-          results.push(...await Promise.allSettled(group.map(receive)));
-          if(results.some(result=>result.status==='rejected'))break;
+        const transfers=batch.filter(item=>!prepared.has(item.media.id));
+        transferBudget-=transfers.length;
+        for(let start=0;start<transfers.length;start+=receiveConcurrency){
+          if((start||prepared.size)&&Date.now()>=deadline)break;
+          checkReceiveResults(await Promise.allSettled(transfers.slice(start,start+receiveConcurrency).map(receive)));
         }
-        // Finish every copy/checkpoint before failure or cleanup. A permanent error
-        // must not become retryable just because another request failed first.
-        const errors=results.filter((result):result is PromiseRejectedResult=>result.status==='rejected').map(result=>result.reason);
-        if(errors.length)throw errors.find(error=>error instanceof Error&&'status'in error&&'code'in error&&Number(error.status)<500&&Number(error.status)!==429)??errors[0];
       }
       if(operation.receipt.receivedMedia===operation.receipt.totalMedia){
         const current=await currentMaterialsPrincipal(this.env,principal);

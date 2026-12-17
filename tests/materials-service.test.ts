@@ -1,4 +1,5 @@
 import{afterEach,beforeEach,describe,expect,it,vi}from'vitest';
+import{createHash}from'node:crypto';
 import{readFileSync}from'node:fs';
 import{testDb}from'./helpers/db';
 import{cleanupPreparedMedia}from'../src/worker/materials-preparation';
@@ -60,11 +61,12 @@ describe('durable confirmed materials receiver',()=>{
   const progress=()=>service.status(fixture.principal,fixture.submissionId);
   const finish=async(limit=5)=>{for(let i=0;i<limit;i++){await service.tick();const receipt=await service.status(fixture.principal,fixture.submissionId);if(receipt.state!=='receiving')return receipt;}throw Error('did not finish');};
   const sources=()=>[...objects].filter(([key])=>key.startsWith('projects/')).map(([,o])=>o.options.customMetadata.deliverySource);
-  function withListings(){
+  function withListings(checksums=false){
     const list=vi.fn(async({prefix,include}:R2ListOptions)=>{
       const entries=[...objects].filter(([key])=>key.startsWith(prefix!));
       return {truncated:false,objects:entries.map(([key,o])=>({
         key,size:o.bytes.length,httpMetadata:include?.includes('httpMetadata')?o.options.httpMetadata:undefined,
+        checksums:checksums&&o.options.sha256?{sha256:createHash('sha256').update(o.bytes).digest()}:undefined,
         customMetadata:include?.includes('customMetadata')?o.options.customMetadata:undefined,
       }))};
     });
@@ -82,6 +84,83 @@ describe('durable confirmed materials receiver',()=>{
     }
     expect(websiteCalls).toEqual([]);
   }
+  async function submitPairs(count:number,prepared=count){
+    fixture=await materialsFixture(4);
+    const {products,media}=fixture.materials;
+    for(let i=media.length;i<count;i++){
+      const id=`m${i}`,product=products[i%products.length];
+      fixture.materials.imageBindings.push({slotId:'product-gallery',productId:product.id,mediaId:id,itemIndex:product.galleryMediaIds.length,fit:'contain',focalPoint:{x:.5,y:.5},alt:{en:product.name}});
+      product.galleryMediaIds.push(id);
+      media.push({...media[0],id});
+    }
+    withListings(true);
+    await stageGallery(prepared,true);
+    await service.submit(fixture.principal,fixture);
+  }
+  it.each([40,41])('checks two groups in parallel, persists the faster one immediately and receives 41 images with %i pairs in one tick',async prepared=>{
+    await submitPairs(41,prepared);
+    const slow=deferred();
+    verify.mockImplementationOnce(()=>slow.promise);
+    const tick=service.tick();
+    try{
+      await vi.waitFor(async()=>expect(await progress()).toMatchObject({state:'receiving',receivedMedia:8}));
+      expect(verify).toHaveBeenCalledTimes(2);
+      expect(websiteCalls).toEqual(['reserve']);
+    }finally{slow.resolve(new Response(null,{status:204}));await tick;}
+    expect(await progress()).toMatchObject({state:'accepted',receivedMedia:41});
+    const groups=verify.mock.calls.map(([body])=>(body as {mediaIds:string[]}).mediaIds);
+    expect(groups.every(group=>group.length<=8)).toBe(true);
+    expect(groups.flat()).toEqual(fixture.materials.media.slice(0,prepared).map(media=>media.id));
+    expect(fetches).toBe(41-prepared);expect(websiteCalls).toEqual(['reserve','commit']);
+  });
+  it('starts no new verification group after the tick deadline and resumes only missing IDs',async()=>{
+    await submitPairs(17);
+    let now=Date.now();
+    vi.spyOn(Date,'now').mockImplementation(()=>now);
+    verify.mockImplementationOnce(async()=>{now+=60_000;return new Response(null,{status:204});});
+    await service.tick();
+    expect(await progress()).toMatchObject({state:'receiving',receivedMedia:16});
+    expect(verify).toHaveBeenCalledTimes(2);
+    service=createService();await service.tick();
+    expect((await progress()).state).toBe('accepted');
+    expect(verify).toHaveBeenLastCalledWith(expect.objectContaining({mediaIds:['m16']}));
+    expect(websiteCalls).toEqual(['reserve','commit']);
+  });
+  it.each([204,409])('settles a concurrent verification (%i) before handling a rate limit',async status=>{
+    await submitPairs(17);
+    const slow=deferred();
+    verify.mockResolvedValueOnce(new Response(null,{status:429})).mockImplementationOnce(()=>slow.promise);
+    const tick=service.tick();
+    try{
+      await vi.waitFor(()=>expect(verify).toHaveBeenCalledTimes(2));
+      expect((await progress()).state).toBe('receiving');
+      expect(websiteCalls).toEqual(['reserve']);
+    }finally{slow.resolve(new Response(null,{status}));await tick;}
+    expect(fetches).toBe(0);expect(await store.list('projects')).toHaveLength(0);
+    if(status===409){
+      expect(await progress()).toMatchObject({state:'failed',receivedMedia:0,retryable:false});
+      expect(objects.size).toBe(0);expect(websiteCalls).toEqual(['reserve','release']);
+      return;
+    }
+    expect(await progress()).toMatchObject({state:'failed',receivedMedia:8,retryable:true});
+    service=createService();await service.submit(fixture.principal,fixture);await service.tick();
+    expect((await progress()).state).toBe('accepted');
+    const retried=verify.mock.calls.slice(2).flatMap(([body])=>(body as {mediaIds:string[]}).mediaIds);
+    expect(retried).toEqual([...fixture.materials.media.slice(0,8),fixture.materials.media[16]].map(media=>media.id));
+    expect(websiteCalls).toEqual(['reserve','commit']);
+  });
+  it('keeps the transfer budget when a previous sender rejects prepared verification',async()=>{
+    await submitPairs(41);
+    verify.mockImplementation(async()=>new Response(null,{status:404}));
+    try{
+      await service.tick();
+      expect(await progress()).toMatchObject({state:'receiving',receivedMedia:32});
+      expect(fetches).toBe(32);
+      service=createService();await service.tick();
+      expect((await progress()).state).toBe('accepted');
+      expect(fetches).toBe(41);expect(websiteCalls).toEqual(['reserve','commit']);
+    }finally{verify.mockImplementation(async()=>new Response(null,{status:204}));}
+  });
   it('adopts both private files across edits only after checking the current frozen revision',async()=>{
     fixture=await materialsFixture(9);
     withListings();
@@ -575,7 +654,7 @@ describe('durable confirmed materials receiver',()=>{
     fixture=await materialsFixture(8);const list=withListings(),head=vi.spyOn(env.MEDIA,'head');
     if(reason==='network')list.mockRejectedValueOnce(new Error('unavailable'));
     else list.mockResolvedValueOnce({truncated:reason==='truncated',objects:reason==='truncated'?[]:[
-      {key:'incomplete',size:1,httpMetadata:undefined,customMetadata:undefined},
+      {key:'incomplete',size:1,httpMetadata:undefined,customMetadata:undefined,checksums:undefined},
     ]});
     await service.submit(fixture.principal,fixture);
     expect((await finish()).state).toBe('accepted');

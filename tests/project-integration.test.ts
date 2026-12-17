@@ -8,10 +8,10 @@ vi.mock('../src/worker/materials-auth', () => ({verifyMaterialsSecret:vi.fn(asyn
 vi.mock('../src/worker/project-service-status', () => ({readProjectServiceStatus:vi.fn(async()=>Response.json({ok:true})),readProjectServiceStatusBatch:vi.fn(async()=>Response.json({schemaVersion:'wr-project-status-batch-v1',items:[]}))}));
 let app:Hono<HonoEnv>;
 const forwarded:Request[]=[];
-const env={COORDINATOR:{getByName:()=>({fetch:async(request:Request)=>{forwarded.push(request);return Response.json({ok:true});}})}};
+const env={MEDIA:{get:async()=>null},COORDINATOR:{getByName:()=>({fetch:async(request:Request)=>{forwarded.push(request);return Response.json({ok:true});}})}};
 beforeEach(()=>{vi.clearAllMocks();forwarded.length=0;app=new Hono<HonoEnv>();app.onError((error,c)=>c.json({message:error.message},('status'in error?error.status:500) as 400));registerProjectIntegration(app);});
 const send=(action:string,body:Record<string,unknown>)=>app.request(`https://web.example/projects/11111111-1111-4111-8111-111111111111/${action}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({principal:{userId:'owner',workspaceId:'workspace'},...body})},env);
-it('forwards fixed-version preview and asset POST contracts as read-only coordinator GET requests',async()=>{
+it('forwards unarchived fixed-version preview and asset POST contracts as read-only coordinator GET requests',async()=>{
   expect((await send('preview',{expectedVersion:7,proxyBasePath:'/api/web-radar/projects/example'})).status).toBe(200);
   expect((await send('assets/image-1',{expectedVersion:7})).status).toBe(200);
   expect(forwarded.map(request=>request.method)).toEqual(['GET','GET']);
