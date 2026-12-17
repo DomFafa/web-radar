@@ -1,4 +1,7 @@
+import { createHmac } from 'node:crypto';
 import { beforeEach, expect, it, vi } from 'vitest';
+import { ApiError } from '../src/worker/http';
+import { websiteResultAssetKey, websiteResultKey } from '../src/worker/website-results';
 import { Hono } from 'hono';
 import type { HonoEnv } from '../src/worker/env';
 import { registerProjectIntegration } from '../src/worker/project-integration';
@@ -80,4 +83,89 @@ it('accounts for entry validation separately from the direct status read using n
     expect(response.headers.get('Server-Timing')).toBe('wr-status-pre;dur=5.0, wr-status-direct;dur=11.0, wr-status-entry;dur=16.0');
     expect(await response.json()).toEqual({ schemaVersion: 'wr-project-status-batch-v1', items: [] });
   } finally { clock.mockRestore(); }
+});
+
+const key = 'p'.repeat(40);
+const preparedIds = [...'abcde'].map(c => 'prepared-' + c.repeat(64));
+const actor = { userId: 'owner', workspaceId: 'workspace' };
+function grant(values: Record<string, unknown> = {}) {
+  const payload = JSON.stringify({ purpose: 'website-preview-media-v1', issuedAt: Date.now(), projectId: batchIds[0],
+    principal: actor, expectedVersion: 7, ids: [preparedIds[0]], ...values });
+  return { payload, signature: createHmac('sha256', key).update(payload).digest('hex') };
+}
+function edgeFixture() {
+  const project = { id: batchIds[0], workspaceId: actor.workspaceId, ownerId: actor.userId, version: 7 };
+  const assets = preparedIds.map(id => ({ id, projectId: project.id, size: 1, contentType: 'image/png',
+    key: websiteResultAssetKey(project.id, project.version, id) }));
+  const get = vi.fn(async (path: string) => {
+    if (path === websiteResultKey(project.id, project.version)) return { text: async () => JSON.stringify({ project, assets }) };
+    const index = assets.findIndex(asset => asset.key === path);
+    return index < 0 ? null : { size: 1, arrayBuffer: async () => Uint8Array.of(index).buffer };
+  });
+  const bindings = { ...env, PRODUCT_RADAR_BASE_URL: 'https://pr.example', PRODUCT_RADAR_INTEGRATION_SECRET: key, MEDIA: { get } };
+  const post = (body: unknown, path = 'preview-media', headers: Record<string, string> = {}) =>
+    app.request('https://web.example/projects/' + project.id + '/' + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-WR-Private-Preview': 'v1', ...headers },
+      body: JSON.stringify(body),
+    }, bindings);
+  return { get, post };
+}
+
+it.each([1, 5])('delivers %i signed archived images as multipart using the current role and exact version', async count => {
+  const { post, get } = edgeFixture(), ids = preparedIds.slice(0, count).reverse(), ticket = grant({ ids });
+  const result = await post(ticket);
+  expect(result.status).toBe(200);
+  expect(result.headers.get('Cache-Control')).toBe('no-store');
+  expect(result.headers.get('Content-Type')).toMatch(/^multipart\/form-data;/);
+  const data = await result.formData();
+  expect([...data.keys()]).toEqual(ids);
+  for (const id of ids) expect(await (data.get(id) as Blob).arrayBuffer()).toEqual(Uint8Array.of(preparedIds.indexOf(id)).buffer);
+  expect(get).toHaveBeenCalledTimes(count + 1);
+  expect(verifyMaterialsSecret).not.toHaveBeenCalled();
+  expect(currentMaterialsPrincipal).toHaveBeenCalledWith(expect.anything(), actor, 'batch');
+  vi.mocked(currentMaterialsPrincipal).mockRejectedValueOnce(new ApiError(403, 'user_disabled', 'disabled'));
+  expect((await post(ticket)).status).toBe(403);
+  expect(get).toHaveBeenCalledTimes(count + 1);
+  expect(forwarded).toEqual([]);
+});
+
+it('rejects invalid signed scope, altered bytes, and expired or future tickets before touching private state', async () => {
+  const { post, get } = edgeFixture(), ticket = grant();
+  for (const invalid of [
+    { ...ticket, payload: ticket.payload + ' ' }, { ...ticket, signature: '0'.repeat(64) },
+    grant({ projectId: batchIds[1] }), grant({ issuedAt: Date.now() - 15001 }), grant({ issuedAt: Date.now() + 5000 }),
+  ]) expect((await post(invalid)).status).toBe(401);
+  for (const bad of [
+    { ...ticket, other: 1 }, grant({ purpose: 'other' }), grant({ issuedAt: 1.1 }),
+    grant({ principal: { ...actor, systemRole: 'super_admin' } }), grant({ expectedVersion: undefined }),
+    grant({ expectedVersion: 0 }), grant({ ids: [] }), grant({ ids: [...preparedIds, 'prepared-' + 'f'.repeat(64)] }),
+    grant({ ids: [preparedIds[0], preparedIds[0]] }), grant({ ids: ['legacy-asset'] }), grant({ another: true }),
+  ]) expect((await post(bad)).status).toBe(401);
+  expect((await post({ ...ticket, payload: '文'.repeat(1500) })).status).toBe(413);
+  expect((await post(ticket, 'preview-media', { 'Content-Type': 'text/plain' })).status).toBe(400);
+  const incompatible: Record<string, string>[] = [
+    { 'X-WR-Private-Preview': 'v2' }, { 'X-Web-Radar-Secret': key }, { Authorization: 'Bearer token' }, { Cookie: 'session=token' },
+  ];
+  for (const headers of incompatible) expect((await post(ticket, 'preview-media', headers)).status).toBe(401);
+  for (const path of ['status', 'preview', 'assets/' + preparedIds[0], 'publish', 'refresh-publication', 'publication-status'])
+    expect((await post(ticket, path)).status).toBe(401);
+  expect(currentMaterialsPrincipal).not.toHaveBeenCalled();
+  expect(get).not.toHaveBeenCalled();
+  expect(forwarded).toEqual([]);
+});
+
+it('never treats a valid ticket as project permission or access to other versions and assets', async () => {
+  const { post, get } = edgeFixture();
+  for (const options of [{ principal: { ...actor, workspaceId: 'elsewhere' } }, { principal: { ...actor, userId: 'another' } },
+    { expectedVersion: 8 }, { ids: ['prepared-' + 'f'.repeat(64)] }])
+    expect((await post(grant(options))).status).toBe(404);
+  expect(get.mock.calls.every(([path]) => path.endsWith('/result.json'))).toBe(true);
+  expect(forwarded).toEqual([]);
+});
+
+it('retains the existing integration secret and two-image minimum without edge negotiation', async () => {
+  expect((await send('preview-media', { ids: preparedIds.slice(0, 1), expectedVersion: 7 })).status).toBe(400);
+  expect((await send('preview-media', { ids: ['legacy-a', 'legacy-b'], expectedVersion: 7 })).status).toBe(404);
+  expect(verifyMaterialsSecret).toHaveBeenCalledTimes(2);
+  expect(currentMaterialsPrincipal).toHaveBeenCalledTimes(1);
 });
