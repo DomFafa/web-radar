@@ -97,6 +97,38 @@ describe('durable confirmed materials receiver',()=>{
     await stageGallery(prepared,true);
     await service.submit(fixture.principal,fixture);
   }
+  it('checks prepared indexes while reading the snapshot, then uses one role batch per live check',async()=>{
+    await submitPairs(9);
+    const hold=deferred(),list=withListings(true),read=env.MEDIA.get.bind(env.MEDIA);
+    vi.spyOn(env.MEDIA,'get').mockImplementationOnce(async key=>{
+      expect(key).toContain('/confirmed.json');
+      await hold.promise;
+      return read(key);
+    });
+    const batch=vi.spyOn(env.DB,'batch');
+    const tick=service.tick();
+    try{
+      await vi.waitFor(()=>expect(list).toHaveBeenCalledTimes(2),{timeout:600});
+      expect(verify).not.toHaveBeenCalled();
+      expect(websiteCalls).toEqual(['reserve']);
+    }finally{hold.resolve(new Response());await tick;}
+    expect(await progress()).toMatchObject({state:'accepted',receivedMedia:9});
+    expect(batch.mock.calls.filter(([queries])=>queries.length===2)).toHaveLength(2);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(websiteCalls).toEqual(['reserve','commit']);
+  });
+  it('rechecks local suspension after verifying prepared media and before commit',async()=>{
+    await submitPairs(9);
+    verify.mockImplementationOnce(async()=>{
+      await env.DB.prepare("UPDATE wr_members SET status='disabled' WHERE workspace_id=? AND user_id=?")
+        .bind(fixture.principal.workspaceId,fixture.principal.userId).run();
+      return new Response(null,{status:204});
+    });
+    await service.tick();
+    expect(await progress()).toMatchObject({state:'failed',retryable:false,error:{code:'user_disabled'}});
+    expect(websiteCalls).toEqual(['reserve','release']);
+    expect(await store.list('projects')).toEqual([]);
+  });
   it.each([40,41])('checks two groups in parallel, persists the faster one immediately and receives 41 images with %i pairs in one tick',async prepared=>{
     await submitPairs(41,prepared);
     const slow=deferred();

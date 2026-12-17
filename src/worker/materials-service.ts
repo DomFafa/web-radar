@@ -79,6 +79,14 @@ export class MaterialsService {
     return row?{fingerprint:row.fingerprint,operation:JSON.parse(row.result)}:undefined;
   }
   private update(scope:string,operation:Operation){return this.env.DB.prepare('UPDATE idempotency SET result=? WHERE scope=? AND request_id=?').bind(JSON.stringify(operation),scope,operation.receipt.submissionId);}
+  private async settleAccepted(principal:Principal,scope:string,operation:Operation){
+    const [project,claim]=await Promise.all([
+      this.store.one<Project>('projects',operation.projectId),
+      this.websiteQuota.find(scope,operation.receipt.submissionId),
+    ]);
+    if(!project||!canManage(project,principal))throw new ApiError(404,'project_not_found','已接收的项目已删除或无权访问。');
+    if(claim)await this.websiteQuota.commit(claim);
+  }
   private async pendingCreation(scope:string,operation:Operation){
     const claim=await this.websiteQuota.find(scope,operation.receipt.submissionId);
     if(claim?.productCount&&(claim.state!=='reserved'||claim.projectId!==operation.projectId))
@@ -106,11 +114,7 @@ export class MaterialsService {
     if(existing){
       if(existing.fingerprint!==fingerprint)throw new ApiError(409,'submission_payload_conflict','相同提交标识不能用于不同内容。');
       const operation=existing.operation;
-      if(operation.receipt.state==='accepted'){
-        const p=await this.store.one<Project>('projects',operation.projectId);
-        if(!p||!canManage(p,principal))throw new ApiError(404,'project_not_found','已接收的项目已删除或无权访问。');
-        const claim=await this.websiteQuota.find(scope,input.submissionId);if(claim)await this.websiteQuota.commit(claim);
-      }
+      if(operation.receipt.state==='accepted')await this.settleAccepted(principal,scope,operation);
       if(operation.receipt.state==='failed'&&operation.receipt.retryable&&!operation.cleaned){
         const claim=await this.websiteQuota.find(scope,input.submissionId);if(claim)await this.websiteQuota.reserve(claim);
         await this.target(principal,input);operation.receipt.state='receiving';delete operation.receipt.error;delete operation.receipt.retryable;operation.principal=principal;
@@ -135,13 +139,9 @@ export class MaterialsService {
     await this.hooks.schedule(Date.now()+1000);return operation.receipt;
   }
   async status(principal:Principal,id:string):Promise<MaterialsReceipt>{
-    const row=await this.read(await scopeFor(principal),id);
+    const scope=await scopeFor(principal),row=await this.read(scope,id);
     if(!row)throw new ApiError(404,'materials_submission_not_found','没有该资料提交记录。');
-    if(row.operation.receipt.state==='accepted'){
-      const p=await this.store.one<Project>('projects',row.operation.projectId);
-      if(!p||!canManage(p,principal))throw new ApiError(404,'project_not_found','已接收的项目已删除或无权访问。');
-      const claim=await this.websiteQuota.find(await scopeFor(principal),id);if(claim)await this.websiteQuota.commit(claim);
-    }
+    if(row.operation.receipt.state==='accepted')await this.settleAccepted(principal,scope,row.operation);
     return row.operation.receipt;
   }
   tick():Promise<void>{
@@ -162,13 +162,22 @@ export class MaterialsService {
     const {scope,operation}=selected;
     const deadline=Date.now()+receiveTickMs;
     try{
-      const principal=await currentMaterialsPrincipal(this.env,operation.principal);
+      const principal=await currentMaterialsPrincipal(this.env,operation.principal,'batch');
       if(!writeBusiness(principal))throw new ApiError(403,'read_only_role','当前角色不能接收或修改项目资料。');
-      const source=await this.env.MEDIA.get(operation.snapshotKey);
-      if(!source)throw new ApiError(409,'materials_snapshot_missing','已确认资料快照不存在。');
-      const input=materialsSubmissionSchema.parse(JSON.parse(await source.text()));
       // A previous binary may already have checkpointed ordinary assets.
       if(operation.prepared&&Object.keys(operation.assets).length)delete operation.prepared;
+      // Prepared IDs belong only to reserved creations. Their two private prefixes
+      // are known before reading the snapshot. Wait for live access and the claim
+      // first, and never use a listing as proof of the current source revision.
+      const preparedClaim=operation.prepared?await this.pendingCreation(scope,operation):undefined;
+      const listPairs=preparedClaim?.productCount&&operation.receipt.totalMedia-operation.receipt.receivedMedia>receiveConcurrency;
+      const [snapshot,pairs,copies]=await Promise.all([
+        this.env.MEDIA.get(operation.snapshotKey).then(source=>source?.text()),
+        listPairs?indexMaterialAssets(this.env,`projects/${operation.projectId}/assets/`):undefined,
+        listPairs?indexMaterialAssets(this.env,websiteResultAssetKey(operation.projectId,1,'')):undefined,
+      ]);
+      if(snapshot===undefined)throw new ApiError(409,'materials_snapshot_missing','已确认资料快照不存在。');
+      const input=materialsSubmissionSchema.parse(JSON.parse(snapshot));
       const incoming=await Promise.all(input.materials.media.map(async(media,index)=>{
         const id=operation.prepared ? await preparedAssetId(operation.projectId,media) : materialAssetId(input.submissionId,index);
         const key=`projects/${operation.projectId}/assets/${id}`;
@@ -177,7 +186,7 @@ export class MaterialsService {
       }));
       // Only a reserved creation owns a new result namespace. Build its actual
       // draft once, so unreferenced uploads don't become billed result assets.
-      const creation=input.target.mode==='create'?await this.pendingCreation(scope,operation):undefined;
+      const creation=input.target.mode==='create'?preparedClaim??await this.pendingCreation(scope,operation):undefined;
       const draftForCreate=creation?.productCount
         ?draftFromMaterials(input,Object.fromEntries(incoming.map(({media,asset})=>[media.id,asset]))):undefined;
       const references=draftForCreate?new Set(assetReferences(draftForCreate)):undefined;
@@ -203,11 +212,8 @@ export class MaterialsService {
           throw error;
         }
       };
-      const [originals,copies]=creation?.productCount&&pending.length>receiveConcurrency
-        ?await Promise.all([
-          indexMaterialAssets(this.env,`projects/${operation.projectId}/assets/${operation.prepared?'':materialAssetPrefix(input.submissionId)}`),
-          operation.prepared?indexMaterialAssets(this.env,websiteResultAssetKey(operation.projectId,1,'')):undefined,
-        ]):[];
+      const originals=!operation.prepared&&creation?.productCount&&pending.length>receiveConcurrency
+        ?await indexMaterialAssets(this.env,`projects/${operation.projectId}/assets/${materialAssetPrefix(input.submissionId)}`):pairs;
       // A complete listing with native checksums needs no per-file reads.
       // Missing pairs still consume the original authenticated transfer budget.
       const indexedPairs=operation.prepared&&originals&&copies&&
@@ -301,8 +307,8 @@ export class MaterialsService {
         }
       }
       if(operation.receipt.receivedMedia===operation.receipt.totalMedia){
-        const current=await currentMaterialsPrincipal(this.env,principal);
-      if(!writeBusiness(current))throw new ApiError(403,'read_only_role','当前角色不能接收或修改项目资料。');
+        const current=await currentMaterialsPrincipal(this.env,principal,'batch');
+        if(!writeBusiness(current))throw new ApiError(403,'read_only_role','当前角色不能接收或修改项目资料。');
         await this.hooks.lock(async()=>{
           const target=await this.target(current,input);
           const previousAssets=target?.draft.productDisplayGroups?.length?await this.store.list<Asset>('assets','project_id=?',[target.id]):[];

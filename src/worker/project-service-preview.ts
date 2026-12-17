@@ -3,6 +3,7 @@ import type { DesignPage, Language, Principal, Project } from '../shared/model';
 import type { ProjectServicePreview } from '../shared/project-service';
 import { plannedPages } from '../shared/site-brief';
 import type { RenderOptions } from '../templates';
+import { assetResponse } from './asset-response';
 import { DomainError, expectedVersion, requireCondition } from './domain';
 import { domainErrorResponse } from './domain-error-response';
 import { testMode, type AppEnv } from './env';
@@ -28,6 +29,35 @@ export function projectServiceOrigin(env: AppEnv): string {
   return url.origin;
 }
 
+// Only hint concrete GETs from this saved language and version. These hints
+// are never used for authorization or in place of parsing the requested page.
+function mediaHints(archive: WebsiteResult, lang: Language) {
+  const { project } = archive;
+  const available = new Set(archive.assets.filter(file => file.projectId === project.id && file.contentType.startsWith('image/')
+    && file.size <= 4 * 1024 * 1024 && file.key === websiteResultAssetKey(project.id, project.version, file.id)).map(file => file.id));
+  const hints: NonNullable<ProjectServicePreview['mediaHints']> = [];
+  let remaining = 128, pages = 24;
+  for (const page of plannedPages(project.draft)) {
+    const products = page === 'detail' ? project.draft.products.map(p => p.id) : [undefined];
+    for (const productId of products) {
+      if (!remaining || !pages) return hints;
+      pages--;
+      const html = archive.pages[siteFilePath(lang, page, productId)];
+      if (!html) continue;
+      const ids = new Set<string>();
+      for (const [, id, asset, version] of html.matchAll(/\/api\/web-radar\/projects\/([a-z0-9-]+)\/assets\/([A-Za-z0-9_-]{1,120})\?expectedVersion=(\d+)\b/g)) {
+        if (id === project.id && version === String(project.version) && available.has(asset)) ids.add(asset);
+        if (ids.size >= Math.min(12, remaining)) break;
+      }
+      if (ids.size) {
+        hints.push({ page, lang, ...(productId ? { productId } : {}), ids: [...ids] });
+        remaining -= ids.size;
+      }
+    }
+  }
+  return hints;
+}
+
 export async function projectServicePreview(project: Project, query: URLSearchParams, origin: string,
   source: WebsiteResult | ((options: RenderOptions) => Promise<string>)): Promise<Response> {
   const draft = project.draft, lang = (query.get('lang') || draft.languages[0]) as Language;
@@ -44,7 +74,7 @@ export async function projectServicePreview(project: Project, query: URLSearchPa
   const prepareRuntime = projectPreviewPrepareForDraft(draft);
   const response: ProjectServicePreview = { schemaVersion: 'wr-project-service-v1', projectId: project.id,
     projectVersion: project.version, page, lang, productId, proxyBasePath, assetBaseUrl: origin, runtime: projectPreviewRuntimeForDraft(draft),
-    ...(typeof source !== 'function' ? { mediaBatchSize: 5 } : {}),
+    ...(typeof source !== 'function' ? { mediaBatchSize: 5, mediaHints: mediaHints(source, lang) } : {}),
     ...(prepareRuntime ? { prepareRuntime } : {}),
     html: projectPreviewHtml(html, proxyBasePath, origin, { page, lang, productId, expectedVersion: project.version }) };
   const result = Response.json(response, { headers: { 'Cache-Control': 'no-store' } });
@@ -55,20 +85,22 @@ export async function projectServicePreview(project: Project, query: URLSearchPa
 // The integration has just refreshed this principal. Keep immutable reads here,
 // before the coordinator boundary, and never use a live draft in a media batch.
 export async function readArchivedPreview(env: AppEnv, principal: Principal, projectId: string, version: number,
-  query: URLSearchParams, ids?: string[]): Promise<Response | undefined> {
+  query: URLSearchParams, media?: { ids: string[] } | { id: string; request: Request }): Promise<Response | undefined> {
   try {
     const archive = await loadWebsiteResult(env, projectId, version);
-    if (!archive && !ids) return undefined;
+    if (!archive && (!media || 'id' in media)) return undefined;
     requireCondition(archive && archive.project.id === projectId && canManage(archive.project, principal),
       404, 'project_not_found', '项目不存在或没有访问权限。');
     expectedVersion(archive.project, version);
-    if (!ids) return await projectServicePreview(archive.project, query, projectServiceOrigin(env), archive);
-    const files = ids.map(id => {
+    if (!media) return await projectServicePreview(archive.project, query, projectServiceOrigin(env), archive);
+    const lookup = (id: string) => {
       const file = archive.assets.find(item => item.id === id);
       requireCondition(file && file.projectId === projectId && file.key === websiteResultAssetKey(projectId, version, id),
         404, 'asset_not_found', '素材不存在。');
       return file;
-    });
+    };
+    if ('id' in media) return await assetResponse(env, media.request, lookup(media.id));
+    const files = media.ids.map(lookup);
     requireCondition(files.every(f => /^image\/(jpeg|png|webp|avif|gif|svg\+xml)$/.test(f.contentType) && Number.isSafeInteger(f.size) && f.size > 0)
       && files.reduce((size, f) => size + f.size, 0) <= 4 * 1024 * 1024, 413, 'single_media_required', '请逐个加载这些素材。');
     const blobs = await Promise.all(files.map(async file => {

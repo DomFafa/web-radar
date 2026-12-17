@@ -21,7 +21,7 @@ export function registerMaterialsIntegration(app:Hono<HonoEnv>){
     const parsed=materialsSubmissionSchema.safeParse(await jsonBody(c.req.raw,1024*1024));
     if(!parsed.success)return c.json({code:'invalid_materials',message:'已确认资料格式有误。',issues:parsed.error.issues.map(i=>({path:i.path.join('.'),code:i.code,message:i.message}))},400);
     if(!parentOrigins(c.env).includes(parsed.data.parentOrigin))throw new ApiError(403,'origin_forbidden','此来源不允许打开 Web Radar。');
-    const principal=await currentMaterialsPrincipal(c.env,parsed.data.principal);
+    const principal=await currentMaterialsPrincipal(c.env,parsed.data.principal,'batch');
     const { appRole: _localRole, ...externalPrincipal } = principal;
     return forward(c,'',principal,{...parsed.data,principal:externalPrincipal});
   });
@@ -29,7 +29,7 @@ export function registerMaterialsIntegration(app:Hono<HonoEnv>){
     await verifyMaterialsSecret(c.req.raw,c.env);
     const parsed=z.strictObject({principal:materialsPrincipalSchema}).safeParse(await jsonBody(c.req.raw));
     if(!parsed.success||!z.uuid().safeParse(c.req.param('id')).success)throw new ApiError(400,'invalid_materials_status','资料接收查询参数无效。');
-    const principal=await currentMaterialsPrincipal(c.env,parsed.data.principal);
+    const principal=await currentMaterialsPrincipal(c.env,parsed.data.principal,'batch');
     return forward(c,'/'+encodeURIComponent(c.req.param('id'))+'/status',principal,{});
   });
 }

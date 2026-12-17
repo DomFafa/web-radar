@@ -157,7 +157,13 @@ describe('Product Radar private project service', () => {
     vi.mocked(fetch).mockClear();
     const page = await call(p.id, 'preview', { page: 'contact', productId: 'p1', expectedVersion });
     expect(page.headers.get('Server-Timing')).toContain('wr-preview-direct');
-    expect(await page.json()).toMatchObject({ page: 'contact', productId: 'p1', mediaBatchSize: 5 });
+    const data = await page.json() as { mediaHints: { page: string; productId?: string; ids: string[]; lang: string }[] };
+    expect(data).toMatchObject({ page: 'contact', productId: 'p1', mediaBatchSize: 5 });
+    for (const product of p.draft.products) {
+      const hint = data.mediaHints.find(h => h.page === 'detail' && h.productId === product.id && h.lang === 'en');
+      expect(hint?.ids).toContain(product.imageAssetId);
+    }
+    expect(data.mediaHints.flatMap(h => h.ids).every(id => archive.assets.some(file => file.id === id))).toBe(true);
     const get = vi.spyOn(env.MEDIA, 'get');
     const read = () => call(p.id, 'preview-media', { ids, expectedVersion });
     const response = await read();
@@ -167,6 +173,12 @@ describe('Product Radar private project service', () => {
     for (const id of ids) expect(new Uint8Array(await (form.get(id) as File).arrayBuffer())).toEqual(materialsPng);
     expect(get).toHaveBeenCalledTimes(3);
     expect(fetch).toHaveBeenCalledTimes(2);
+    const single = await call(p.id, 'assets/' + ids[0], { expectedVersion });
+    expect(single.headers.get('Cache-Control')).toBe('no-store');
+    expect(single.headers.get('Server-Timing')).toContain('wr-preview-direct');
+    expect(new Uint8Array(await single.arrayBuffer())).toEqual(materialsPng);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect((await call(p.id, 'assets/foreign', { expectedVersion })).status).toBe(404);
     for (const input of [{ ids }, { ids: [ids[0], ids[0]], expectedVersion }, { ids: [...ids,'a','b','c','d'], expectedVersion }])
       expect((await call(p.id, 'preview-media', input)).status).toBe(400);
     expect((await call(p.id, 'preview-media', { ids: [ids[0], 'foreign'], expectedVersion })).status).toBe(404);
@@ -181,6 +193,7 @@ describe('Product Radar private project service', () => {
     get.mockClear();
     revoked = true;
     expect((await read()).status).toBe(403);
+    expect((await call(p.id, 'assets/' + ids[0], { expectedVersion })).status).toBe(403);
     expect((await call(p.id, 'preview', { page: 'contact', expectedVersion })).status).toBe(403);
     expect(get).not.toHaveBeenCalled();
     expect(coordinator).not.toHaveBeenCalled();

@@ -59,7 +59,9 @@ export function registerProjectIntegration(app: Hono<HonoEnv>) {
       if (!parsed.success) throw new ApiError(400, 'invalid_project_service', '项目服务参数无效。');
       const { principal: identity, ...options } = parsed.data;
       const authStarted = performance.now();
-      const principal = await currentMaterialsPrincipal(c.env, identity);
+      const versionedPreview = (action === 'preview' || action === 'preview-media' || assetId) && 'expectedVersion' in options && typeof options.expectedVersion === 'number'
+        ? options.expectedVersion : undefined;
+      const principal = await currentMaterialsPrincipal(c.env, identity, versionedPreview ? 'batch' : undefined);
       const coordinatorStarted = performance.now();
       const url = new URL(`https://coordinator.internal/internal/product-radar-projects/${projectId}/${assetId ? 'assets/' + assetId : action}`);
       const headers = new Headers({ 'X-WR-Principal': encodeURIComponent(JSON.stringify(principal)), 'Content-Type': 'application/json' });
@@ -68,9 +70,9 @@ export function registerProjectIntegration(app: Hono<HonoEnv>) {
       const mutating = action === 'publish' || action === 'refresh-publication';
       if (!mutating && action !== 'preview-media') for (const [key, value] of Object.entries(options)) url.searchParams.set(key, String(value));
       const statusRead = action === 'status' || action === 'publication-status';
-      const direct = (action === 'preview' || action === 'preview-media') && 'expectedVersion' in options && typeof options.expectedVersion === 'number'
-        ? await readArchivedPreview(c.env, principal, projectId, options.expectedVersion, url.searchParams, 'ids' in options && Array.isArray(options.ids) ? options.ids : undefined)
-        : undefined;
+      const media = assetId ? { id: assetId, request: new Request(url, { headers }) }
+        : 'ids' in options && Array.isArray(options.ids) ? { ids: options.ids } : undefined;
+      const direct = versionedPreview ? await readArchivedPreview(c.env, principal, projectId, versionedPreview, url.searchParams, media) : undefined;
       const response = direct ?? (statusRead ? await readProjectServiceStatus(c.env, principal, projectId, action, url.searchParams)
         : await c.env.COORDINATOR.getByName('global').fetch(new Request(url, {
         method: mutating ? 'POST' : 'GET', headers,

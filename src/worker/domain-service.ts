@@ -1,3 +1,4 @@
+import { assetResponse } from './asset-response';
 import { MAX_WEBSITE_PRODUCTS } from "../shared/website-limits";
 import { applyUserAccess } from './user-access';
 import { writeBusiness } from '../shared/access';
@@ -494,10 +495,10 @@ export class DomainService {
         try {
           return await privateAssetPreview(request, this.env, asset);
         } catch {
-          return this.assetResponse(request, asset);
+          return assetResponse(this.env, request, asset);
         }
       }
-      return this.assetResponse(request, asset);
+      return assetResponse(this.env, request, asset);
     }
     if (command === 'import' && method === 'POST') {
       const b = await this.body(request);
@@ -765,7 +766,7 @@ export class DomainService {
     if (action === 'assets' && path[2] && request.method === 'GET') {
       const asset = archived ? archived.assets.find(item => item.id === path[2]) : await this.projectAsset(project.id, path[2]);
       requireCondition(asset, 404, 'asset_not_found', '素材不存在。');
-      return this.assetResponse(request, asset);
+      return assetResponse(this.env, request, asset);
     }
     if (action === 'preview' && request.method === 'GET') {
       return projectServicePreview(project, url.searchParams, this.origin(), archived ?? (options => this.renderPage(project.draft, options)));
@@ -1504,42 +1505,6 @@ export class DomainService {
                 ? b[0] === 26 && b[1] === 69 && b[2] === 223 && b[3] === 163
                 : false;
   }
-  private async assetResponse(request: Request, asset: Asset): Promise<Response> {
-    const headers = new Headers({
-      'Cache-Control': 'public, max-age=31536000, immutable',
-      'Content-Type': asset.contentType,
-      'X-Content-Type-Options': 'nosniff',
-      'Accept-Ranges': 'bytes',
-      'Content-Disposition': `inline; filename="${asset.filename.replace(/[^a-zA-Z0-9._-]/g, '_')}"`,
-    });
-    let range: { offset: number; length: number } | undefined;
-    const requested = request.headers.get('Range');
-    if (requested) {
-      const match = /^bytes=(\d*)-(\d*)$/.exec(requested);
-      if (!match || (!match[1] && !match[2]))
-        return new Response(null, {
-          status: 416,
-          headers: { 'Content-Range': `bytes */${asset.size}` },
-        });
-      const start = match[1] ? Number(match[1]) : Math.max(0, asset.size - Number(match[2]));
-      const end =
-        match[1] && match[2] ? Math.min(Number(match[2]), asset.size - 1) : asset.size - 1;
-      if (start >= asset.size || end < start)
-        return new Response(null, {
-          status: 416,
-          headers: { 'Content-Range': `bytes */${asset.size}` },
-        });
-      range = { offset: start, length: end - start + 1 };
-      headers.set('Content-Range', `bytes ${start}-${end}/${asset.size}`);
-    }
-    const object = await this.env.MEDIA.get(asset.key, range ? { range } : undefined);
-    requireCondition(object, 404, 'asset_unavailable', '素材文件不存在。');
-    headers.set('Content-Length', String(range?.length ?? asset.size));
-    return new Response(request.method === 'HEAD' ? null : object.body, {
-      status: range ? 206 : 200,
-      headers,
-    });
-  }
   private async enqueue(
     project: Project,
     principal: Principal,
@@ -2144,7 +2109,7 @@ export class DomainService {
         'asset_not_found',
         'Asset not found',
       );
-      return this.assetResponse(request, await this.projectAsset(projectId, path[1]));
+      return assetResponse(this.env, request, await this.projectAsset(projectId, path[1]));
     }
     if (!path.length || path.join('/') === 'index.html')
       return new Response(null, {
@@ -2528,7 +2493,7 @@ export class DomainService {
     );
     const asset = await this.store.one<Asset>('assets', id);
     requireCondition(asset, 404, 'asset_not_found', '素材不存在。');
-    return this.assetResponse(request, asset);
+    return assetResponse(this.env, request, asset);
   }
   private async wake(): Promise<void> {
     await this.scheduler.schedule(Date.now() + (testMode(this.env) ? 25 : 1000));
